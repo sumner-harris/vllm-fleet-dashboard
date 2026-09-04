@@ -210,6 +210,23 @@ API exposes hostnames, ports, model names and load — no credentials and no way
 reach the vLLM servers through it. Treat the page as visible to anyone on the network
 you open the port to.
 
+### Updating
+
+Re-running the installer is the upgrade path — it stops the service, copies the new
+code in, and restarts:
+
+```bash
+cd vllm-fleet-dashboard
+git pull
+sudo bash deploy/install-dashboard.sh 8080     # same port you installed on
+sudo bash agent/install-agent.sh 9900          # on each node, including this one
+```
+
+The live config is `/opt/vllm-fleet-dashboard/config.yaml`, copied there at install
+time — editing the repo copy alone changes nothing until you re-run the installer
+(which backs up the old one to `config.yaml.bak` if it differs). Your sparkline
+history lives beside it and survives upgrades.
+
 ### Optional: a hostname instead of a port number
 
 `deploy/Caddyfile.example` puts the dashboard behind

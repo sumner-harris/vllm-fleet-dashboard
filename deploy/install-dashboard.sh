@@ -8,11 +8,23 @@ PORT="${1:-8080}"
 DEST=/opt/vllm-fleet-dashboard
 SRC="$(cd "$(dirname "$0")/.." && pwd)"
 
+# Re-running this script is the upgrade path, so stop our own service first —
+# both to free the port for the check below and so new code actually loads.
+UPGRADE=no
+if systemctl list-unit-files vllm-fleet-dashboard.service >/dev/null 2>&1 \
+   && systemctl is-enabled vllm-fleet-dashboard >/dev/null 2>&1; then
+  UPGRADE=yes
+  echo "Existing install found — stopping it to upgrade."
+  systemctl stop vllm-fleet-dashboard || true
+  sleep 1
+fi
+
 # Open WebUI's default is 8080 too, so check before claiming the port.
 if command -v ss >/dev/null 2>&1 && ss -ltn "( sport = :${PORT} )" | grep -q LISTEN; then
-  echo "Port ${PORT} is already in use on this machine:" >&2
+  echo "Port ${PORT} is already in use on this machine by something else:" >&2
   ss -ltnp "( sport = :${PORT} )" 2>/dev/null | tail -n +2 >&2
   echo "Pick another, e.g.: sudo bash deploy/install-dashboard.sh 8088" >&2
+  [ "$UPGRADE" = yes ] && systemctl start vllm-fleet-dashboard || true
   exit 1
 fi
 
@@ -27,6 +39,10 @@ install -d "$DEST"
 cp -r "$SRC/server" "$DEST/"
 install -d "$DEST/agent"
 install -m 0644 "$SRC/agent/spark_agent.py" "$DEST/agent/spark_agent.py"
+if [ -f "$DEST/config.yaml" ] && ! cmp -s "$SRC/config.yaml" "$DEST/config.yaml"; then
+  cp -a "$DEST/config.yaml" "$DEST/config.yaml.bak"
+  echo "Existing config backed up to $DEST/config.yaml.bak"
+fi
 install -m 0640 "$SRC/config.yaml" "$DEST/config.yaml"
 install -m 0644 "$SRC/requirements.txt" "$DEST/requirements.txt"
 
@@ -50,7 +66,8 @@ chmod 640 "$UNIT"
 
 chown -R fleetdash:fleetdash "$DEST"
 systemctl daemon-reload
-systemctl enable --now vllm-fleet-dashboard
+systemctl enable vllm-fleet-dashboard
+systemctl restart vllm-fleet-dashboard   # restart, so an upgrade loads new code
 sleep 2
 systemctl --no-pager --lines=8 status vllm-fleet-dashboard || true
 
