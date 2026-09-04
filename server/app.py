@@ -23,6 +23,8 @@ from typing import Any
 import httpx
 import yaml
 from fastapi import FastAPI, Header, HTTPException
+
+SERVER_VERSION = "1.4.1"
 from fastapi.responses import FileResponse, JSONResponse
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -606,6 +608,7 @@ async def api_fleet(history: bool = True):
     order = [n["name"] for n in CONFIG["nodes"]]
     payload = {
         "title": CONFIG["title"],
+        "server_version": SERVER_VERSION,
         "generated_at": STATE["generated_at"],
         "poll_interval_s": CONFIG["poll_interval_s"],
         "poll_ms": STATE["poll_ms"],
@@ -649,11 +652,16 @@ async def healthz():
     return {"ok": True, "last_poll_age_s": round(stale, 1) if stale else None}
 
 
+NO_STORE = {"Cache-Control": "no-store, must-revalidate", "Pragma": "no-cache"}
+
+
 @app.get("/app.js")
 async def appjs():
-    return FileResponse(STATIC_DIR / "app.js", media_type="application/javascript")
+    return FileResponse(
+        STATIC_DIR / "app.js", media_type="application/javascript", headers=NO_STORE
+    )
 
 
 @app.get("/")
 async def index():
-    return FileResponse(STATIC_DIR / "index.html", media_type="text/html")
+    return FileResponse(STATIC_DIR / "index.html", media_type="text/html", headers=NO_STORE)

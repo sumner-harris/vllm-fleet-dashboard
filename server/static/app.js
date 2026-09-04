@@ -588,8 +588,13 @@ function render(data) {
   const f = data.fleet;
   $("#subtitle").textContent =
     `${f.nodes_total} machines · ${f.endpoints_total} vLLM endpoints · polling every ${data.poll_interval_s}s`;
+  const agents = [...new Set(data.nodes.map((n) => n.agent_version).filter(Boolean))].sort();
+  const behind = agents.filter((v) => v !== data.server_version);
   $("#footPoll").textContent =
-    `last poll ${fmtAgo(data.generated_at)} · took ${data.poll_ms} ms · ${(data.fleet_history || []).length} history points`;
+    `last poll ${fmtAgo(data.generated_at)} · took ${data.poll_ms} ms · ` +
+    `${(data.fleet_history || []).length} history points · dashboard ${data.server_version || "?"}` +
+    (agents.length ? ` · agents ${agents.join(", ")}` : "");
+  $("#footPoll").classList.toggle("mismatch", behind.length > 0);
 }
 
 /* ---------------- data loop ---------------- */
