@@ -37,7 +37,7 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-AGENT_VERSION = "1.4.0"
+AGENT_VERSION = "1.4.1"
 CACHE_TTL = 2.0  # seconds; collapses dashboard polls into one collection
 
 # --------------------------------------------------------------------------
@@ -576,8 +576,8 @@ def blank_entry(port: int, container: dict | None, engine: str) -> dict:
     }
 
 
-def probe_vllm(port: int, container: dict | None) -> dict:
-    base = f"http://127.0.0.1:{port}"
+def probe_vllm(port: int, container: dict | None, host: str = "127.0.0.1") -> dict:
+    base = f"http://{host}:{port}"
     entry = blank_entry(port, container, "vllm")
     try:
         payload = http_json(f"{base}/v1/models")
@@ -596,7 +596,7 @@ def probe_vllm(port: int, container: dict | None) -> dict:
         entry["error"] = str(exc)[:200]
 
     if entry["reachable"]:
-        metrics, metrics_error = fetch_metrics(port)
+        metrics, metrics_error = fetch_metrics(port, host=host)
         entry["metrics"] = metrics
         entry["metrics_error"] = metrics_error
         if not entry["models"] and metrics and metrics.get("_model_names"):
@@ -621,10 +621,10 @@ def mib(value) -> float | None:
     return round(num / 1048576.0, 1)
 
 
-def probe_ollama(port: int, container: dict | None) -> dict:
+def probe_ollama(port: int, container: dict | None, host: str = "127.0.0.1") -> dict:
     """Ollama has no metrics endpoint; what it does have is an honest view of
     which models are resident in VRAM and which are pulled and ready."""
-    base = f"http://127.0.0.1:{port}"
+    base = f"http://{host}:{port}"
     entry = blank_entry(port, container, "ollama")
     entry["metrics"] = None
     entry["metrics_error"] = "Ollama exposes no Prometheus metrics"
@@ -692,9 +692,25 @@ def collect_servers(containers: list[dict]) -> list[dict]:
 
     def probe(item):
         port, container, engine, implicit = item
-        entry = probe_ollama(port, container) if engine == "ollama" else probe_vllm(port, container)
-        entry["implicit"] = implicit
+        run = probe_ollama if engine == "ollama" else probe_vllm
+        entry = run(port, container)
         scope, addrs = classify_bind(port, listens)
+
+        # A server told to bind one interface (OLLAMA_HOST=10.0.0.5:11434, or
+        # vLLM --host <ip>) does not answer on loopback at all. The kernel knows
+        # where it is listening, so try that before giving up.
+        if not entry["reachable"]:
+            for addr in addrs:
+                if addr.startswith(LOOPBACK_PREFIXES) or addr in ("0.0.0.0", "::"):
+                    continue
+                retry = run(port, container, addr)
+                if retry["reachable"]:
+                    retry["probe_host"] = addr
+                    entry = retry
+                    break
+
+        entry.setdefault("probe_host", "127.0.0.1")
+        entry["implicit"] = implicit
         entry["bind_scope"] = scope
         entry["listen_addrs"] = addrs
         return entry
@@ -785,8 +801,8 @@ def parse_prometheus(text: str) -> dict:
     return totals
 
 
-def fetch_metrics(port: int, timeout: float = 2.5) -> tuple[dict | None, str | None]:
-    url = f"http://127.0.0.1:{port}/metrics"
+def fetch_metrics(port: int, timeout: float = 2.5, host: str = "127.0.0.1") -> tuple[dict | None, str | None]:
+    url = f"http://{host}:{port}/metrics"
     try:
         req = urllib.request.Request(url, headers={"Accept": "text/plain"})
         with urllib.request.urlopen(req, timeout=timeout) as resp:

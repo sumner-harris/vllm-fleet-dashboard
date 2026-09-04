@@ -318,7 +318,7 @@ curl -s localhost:8080/api/fleet?history=false \
 | Node *degraded*, "vLLM not answering on port N" | The container is up but the server isn't accepting requests — still loading weights, or it crashed. Check `docker logs`. |
 | "no vLLM server found on this node" | The agent looks for containers whose image or command mentions vLLM. If yours is named something else, set `FLEET_VLLM_PORTS=8000,8001` in the unit file. |
 | `template parsing error: function "dict" not defined` | Agent older than 1.2.0. Upgrade it: re-run `sudo bash agent/install-agent.sh 9900` on that node. |
-| Ollama not showing up | Agent older than 1.3.0, or Ollama isn't on 11434 — set `FLEET_OLLAMA_PORTS` in the unit file. |
+| Ollama not showing up | **Check the agent version first** — `curl -s localhost:9900/health` on that node. Ollama support landed in 1.3.0; an older agent shows GPU and vLLM but never looks for Ollama. Upgrade with `sudo bash agent/install-agent.sh 9900`. If the version is current, Ollama may be on a non-default port: set `FLEET_OLLAMA_PORTS` in the unit file. |
 | Ollama shows "nothing resident" | Normal: `keep_alive` expired and the models unloaded. The next request reloads one. |
 | Ollama row has no tok/s | Expected — Ollama publishes no metrics endpoint. |
 | "Bound to the network but not answering" | The server listens on 0.0.0.0 but the dashboard host can't reach it — almost always a firewall between the two. |
