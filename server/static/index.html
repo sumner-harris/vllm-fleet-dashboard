@@ -221,6 +221,29 @@ code.tunnelcmd{
 .tile svg.spark{height:34px}
 .tile .sparkwrap .cap{font-size:10.5px}
 
+/* ---------- history view ---------- */
+.hbar{display:flex;align-items:center;gap:12px;margin-bottom:14px;flex-wrap:wrap}
+.hempty{padding:26px 20px}
+.hempty .t{font-size:15px;font-weight:620;margin-bottom:5px}
+.hfleet,.hnode{padding:14px 16px 6px;margin-bottom:16px}
+.hhead{display:flex;align-items:baseline;gap:10px;margin-bottom:10px}
+.hhead .t{font-size:15px;font-weight:620;letter-spacing:-.01em}
+.htiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:14px;margin-bottom:6px}
+.htile .label{font-size:12px;color:var(--muted)}
+.htile .val{font-size:23px;font-weight:620;letter-spacing:-.01em;line-height:1.25}
+.htile .val .unit{font-size:12.5px;font-weight:500;color:var(--ink-2);margin-left:3px}
+.htile .foot{font-size:11.5px;color:var(--muted)}
+.hgrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:18px}
+.chart{position:relative;margin:4px 0 12px}
+.chart .cap{display:flex;justify-content:space-between;font-size:11.5px;color:var(--muted);margin-bottom:4px}
+svg.hchart{display:block;width:100%;height:64px;overflow:visible;touch-action:none}
+.hlegend{display:flex;gap:16px;flex-wrap:wrap;margin:0 0 12px 2px}
+.hlegend.toplegend{margin-top:-4px}
+.hlegend .lk{display:inline-flex;align-items:center;gap:6px;font-size:11.5px;color:var(--ink-2)}
+.hlegend .lsw{width:10px;height:10px;border-radius:3px;display:inline-block}
+#tip .tsw{width:8px;height:8px;border-radius:2px;display:inline-block;margin-right:6px}
+#tip .tv{display:flex;align-items:center}
+
 /* ---------- tooltip ---------- */
 #tip{
   position:fixed;z-index:50;pointer-events:none;opacity:0;transition:opacity .1s;
@@ -248,6 +271,7 @@ footer{margin-top:26px;color:var(--muted);font-size:11.5px;display:flex;gap:14px
     <div class="seg" role="group" aria-label="View">
       <button class="btn" id="viewCards" aria-pressed="true">Cards</button>
       <button class="btn" id="viewTable" aria-pressed="false">Table</button>
+      <button class="btn" id="viewHistory" aria-pressed="false">History</button>
     </div>
     <span class="chip good hidden" id="adminMark" title="Admin controls unlocked in this browser">admin</span>
     <button class="btn hidden" id="refresh">Refresh</button>
@@ -280,6 +304,8 @@ footer{margin-top:26px;color:var(--muted);font-size:11.5px;display:flex;gap:14px
     </div>
   </div>
 
+  <div id="history" class="hidden"></div>
+
   <footer>
     <span id="footPoll"></span>
     <span id="footErr" class="err"></span>
@@ -287,5 +313,6 @@ footer{margin-top:26px;color:var(--muted);font-size:11.5px;display:flex;gap:14px
 </div>
 <div id="tip" role="status" aria-live="polite"></div>
 <script src="app.js"></script>
+<script src="history.js"></script>
 </body>
 </html>

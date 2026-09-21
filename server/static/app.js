@@ -673,8 +673,13 @@ function setView(v) {
   localStorage.setItem("fleet.view", v);
   $("#cards").classList.toggle("hidden", v !== "cards");
   $("#tableview").classList.toggle("hidden", v !== "table");
+  $("#history").classList.toggle("hidden", v !== "history");
   $("#viewCards").setAttribute("aria-pressed", String(v === "cards"));
   $("#viewTable").setAttribute("aria-pressed", String(v === "table"));
+  $("#viewHistory").setAttribute("aria-pressed", String(v === "history"));
+  // Daily rows change once a day; fetch them when the view is opened, not on
+  // every live poll.
+  if (v === "history" && typeof loadHistory === "function" && !HIST.loading) loadHistory();
 }
 
 function initTheme() {
@@ -685,6 +690,7 @@ function initTheme() {
 
 $("#viewCards").addEventListener("click", () => setView("cards"));
 $("#viewTable").addEventListener("click", () => setView("table"));
+$("#viewHistory").addEventListener("click", () => setView("history"));
 $("#theme").addEventListener("click", () => {
   const cur = document.documentElement.dataset.theme;
   const dark = cur ? cur === "dark" : matchMedia("(prefers-color-scheme: dark)").matches;

@@ -31,14 +31,26 @@ import shutil
 import socket
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-AGENT_VERSION = "1.4.1"
+AGENT_VERSION = "1.5.0"
 CACHE_TTL = 2.0  # seconds; collapses dashboard polls into one collection
+
+# Continuous GPU sampling. nvidia-smi's utilization figure covers only about the
+# last second, so a dashboard polling every 5s sees ~20% of the timeline and
+# misses short bursts entirely. A background sampler watches the GPU the whole
+# time and reports mean/peak/busy over a rolling window, so a 1-second embedding
+# job is visible no matter when the scrape lands.
+SAMPLE_INTERVAL_MS = int(os.environ.get("FLEET_SAMPLE_INTERVAL_MS", "500"))
+SAMPLE_WINDOW_S = float(os.environ.get("FLEET_SAMPLE_WINDOW_S", "12"))
+BUSY_THRESHOLD = float(os.environ.get("FLEET_BUSY_THRESHOLD", "20"))
+RING_SECONDS = 180.0
 
 # --------------------------------------------------------------------------
 # small helpers
@@ -214,6 +226,97 @@ def host_memory() -> dict:
 UNIFIED_HINTS = ("gb10", "spark", "orin", "thor", "grace blackwell", "igpu")
 
 
+class GpuSampler:
+    """Streams `nvidia-smi ... -lms N` and keeps a short ring of samples.
+
+    One long-lived subprocess, not one per reading, so the cost is negligible.
+    Falls back silently: if nothing can be sampled the agent still reports the
+    point-in-time values it always did.
+    """
+
+    def __init__(self) -> None:
+        self._ring: dict[int, deque] = {}
+        self._lock = threading.Lock()
+        self._proc: subprocess.Popen | None = None
+        self._started = False
+        self._error: str | None = None
+
+    def start(self) -> None:
+        if self._started:
+            return
+        self._started = True
+        threading.Thread(target=self._run, daemon=True, name="gpu-sampler").start()
+
+    def _run(self) -> None:
+        while True:
+            if not shutil.which("nvidia-smi"):
+                self._error = "nvidia-smi not on PATH"
+                return
+            cmd = [
+                "nvidia-smi",
+                "--query-gpu=index,utilization.gpu,memory.used",
+                "--format=csv,noheader,nounits",
+                f"-lms{SAMPLE_INTERVAL_MS}",
+            ]
+            try:
+                self._proc = subprocess.Popen(
+                    cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, bufsize=1
+                )
+            except Exception as exc:
+                self._error = f"sampler failed to start: {exc}"
+                time.sleep(30)
+                continue
+
+            self._error = None
+            try:
+                for line in self._proc.stdout:  # type: ignore[union-attr]
+                    cells = [c.strip() for c in line.split(",")]
+                    if len(cells) < 3:
+                        continue
+                    idx, util, mem = to_num(cells[0]), to_num(cells[1]), to_num(cells[2])
+                    if idx is None or util is None:
+                        continue
+                    now = time.time()
+                    with self._lock:
+                        ring = self._ring.setdefault(int(idx), deque())
+                        ring.append((now, float(util), float(mem or 0)))
+                        cutoff = now - RING_SECONDS
+                        while ring and ring[0][0] < cutoff:
+                            ring.popleft()
+            except Exception as exc:
+                self._error = f"sampler read error: {exc}"
+            time.sleep(5)  # nvidia-smi died (driver reload?) — restart it
+
+    def window(self, index: int, seconds: float = SAMPLE_WINDOW_S) -> dict | None:
+        cutoff = time.time() - seconds
+        with self._lock:
+            ring = self._ring.get(index)
+            pts = [p for p in ring if p[0] >= cutoff] if ring else []
+        if not pts:
+            return None
+        utils = [p[1] for p in pts]
+        mems = [p[2] for p in pts]
+        busy = sum(1 for u in utils if u >= BUSY_THRESHOLD)
+        return {
+            "window_s": round(seconds, 1),
+            "samples": len(pts),
+            "interval_ms": SAMPLE_INTERVAL_MS,
+            "util_mean": round(sum(utils) / len(utils), 1),
+            "util_max": round(max(utils), 1),
+            "util_min": round(min(utils), 1),
+            "busy_pct": round(busy / len(utils) * 100, 1),
+            "busy_threshold": BUSY_THRESHOLD,
+            "mem_used_max_mib": round(max(mems), 1) if any(mems) else None,
+        }
+
+    @property
+    def error(self) -> str | None:
+        return self._error
+
+
+SAMPLER = GpuSampler()
+
+
 def collect_gpus() -> dict:
     gpus, error = gpus_from_nvidia_smi()
     if not gpus:
@@ -227,6 +330,15 @@ def collect_gpus() -> dict:
     )
 
     for gpu in gpus:
+        win = SAMPLER.window(int(gpu.get("index") or 0))
+        gpu["window"] = win
+        if win:
+            # The point sample is a coin flip on a bursty box; the window is not.
+            gpu["util_gpu_pct_sampled"] = gpu.get("util_gpu_pct")
+            gpu["util_gpu_pct"] = win["util_mean"]
+            gpu["util_peak_pct"] = win["util_max"]
+            gpu["busy_pct"] = win["busy_pct"]
+
         # On unified-memory boards (DGX Spark GB10 and friends) the GPU shares
         # one physical pool with the CPU. Report the host pool so the number
         # means something, and label it so the dashboard can say so.
@@ -244,7 +356,13 @@ def collect_gpus() -> dict:
             gpu["unified_memory"] = False
             gpu["memory_source"] = gpu.get("source")
 
-    return {"gpus": gpus, "gpu_error": error, "host_memory": hmem, "unified": unified}
+    return {
+        "gpus": gpus,
+        "gpu_error": error,
+        "host_memory": hmem,
+        "unified": unified,
+        "sampler_error": SAMPLER.error,
+    }
 
 
 def board_model() -> str | None:
@@ -858,6 +976,7 @@ def build_snapshot() -> dict:
         "unified_memory": gpu_info["unified"],
         "gpus": gpu_info["gpus"],
         "gpu_error": gpu_info["gpu_error"],
+        "sampler_error": gpu_info.get("sampler_error"),
         "docker_error": docker_error,
         "containers": containers,
         "servers": servers,
@@ -947,7 +1066,9 @@ def main() -> int:
                     help="print one snapshot as JSON and exit (for testing)")
     args = ap.parse_args()
 
+    SAMPLER.start()
     if args.once:
+        time.sleep(1.5)   # let the sampler collect a couple of points
         print(json.dumps(build_snapshot(), indent=2, default=str))
         return 0
 

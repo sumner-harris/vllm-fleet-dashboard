@@ -22,9 +22,11 @@ from typing import Any
 
 import httpx
 import yaml
-from fastapi import FastAPI, Header, HTTPException
+from fastapi import FastAPI, Header, HTTPException, Query
 
-SERVER_VERSION = "1.4.1"
+from .store import HistoryStore
+
+SERVER_VERSION = "1.5.0"
 from fastapi.responses import FileResponse, JSONResponse
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -40,6 +42,9 @@ DEFAULTS = {
     "history_file": "",             # optional path; survives restarts when set
     "admin_token": "",              # when set, control endpoints require it
     "verify_lan": True,             # probe advertised URLs from the dashboard host
+    "database": "./fleet-history.db",  # long-term daily history; "" disables it
+    "db_flush_s": 60,               # how often raw pre-aggregated rows are written
+    "keep_raw_days": 0,             # 0 = discard raw rows once the day is rolled up
 }
 
 
@@ -86,6 +91,19 @@ def load_config() -> dict:
 
 CONFIG = load_config()
 ADMIN_TOKEN = os.environ.get("FLEET_ADMIN_TOKEN") or CONFIG.get("admin_token") or ""
+
+STORE: HistoryStore | None = None
+if CONFIG.get("database"):
+    try:
+        STORE = HistoryStore(
+            CONFIG["database"],
+            flush_every_s=float(CONFIG.get("db_flush_s", 60)),
+            keep_raw_days=int(CONFIG.get("keep_raw_days", 0)),
+        )
+        print(f"[history] {CONFIG['database']} "
+              f"(flush {CONFIG.get('db_flush_s', 60)}s, keep raw {CONFIG.get('keep_raw_days', 0)}d)")
+    except Exception as exc:
+        print(f"[history] disabled — could not open {CONFIG['database']}: {exc}")
 
 
 def require_admin(token: str | None) -> None:
@@ -523,6 +541,12 @@ async def poll_once() -> None:
     STATE["generated_at"] = now
     STATE["poll_ms"] = int((time.perf_counter() - t0) * 1000)
 
+    if STORE is not None:
+        try:
+            STORE.record(derived_nodes, now, float(CONFIG["poll_interval_s"]))
+        except Exception as exc:
+            print(f"[history] record failed: {exc}")
+
 
 def fleet_summary() -> dict:
     nodes = list(STATE["nodes"].values())
@@ -586,6 +610,13 @@ async def poll_loop() -> None:
         counter += 1
         if counter % 6 == 0:
             persist_history()
+        if STORE is not None:
+            try:
+                rolled = STORE.maybe_rollup()
+                if rolled:
+                    print(f"[history] rolled up {', '.join(rolled)}")
+            except Exception as exc:
+                print(f"[history] rollup failed: {exc}")
         await asyncio.sleep(CONFIG["poll_interval_s"])
 
 
@@ -601,6 +632,8 @@ async def shutdown() -> None:
     if _task:
         _task.cancel()
     persist_history()
+    if STORE is not None:
+        STORE.close()
 
 
 @app.get("/api/fleet")
@@ -646,6 +679,35 @@ async def api_whoami(x_admin_token: str | None = Header(default=None)):
     }
 
 
+@app.get("/api/daily")
+async def api_daily(days: int = Query(30, ge=1, le=3650), include_today: bool = True):
+    """Daily summaries, newest day last. Today is computed live from raw rows."""
+    if STORE is None:
+        raise HTTPException(404, "history database is disabled (set 'database' in config.yaml)")
+    payload = STORE.daily(days)
+    payload["today"] = STORE.today_partial() if include_today else None
+    payload["stats"] = STORE.stats()
+    payload["node_order"] = [n["name"] for n in CONFIG["nodes"]]
+    return JSONResponse(payload)
+
+
+@app.get("/api/history/stats")
+async def api_history_stats():
+    if STORE is None:
+        return {"enabled": False}
+    return {"enabled": True, **STORE.stats()}
+
+
+@app.post("/api/history/rollup")
+async def api_history_rollup(x_admin_token: str | None = Header(default=None)):
+    """Force a rollup now (normally happens at the first poll after midnight)."""
+    require_admin(x_admin_token)
+    if STORE is None:
+        raise HTTPException(404, "history database is disabled")
+    STORE.flush()
+    return {"ok": True, "rolled_up": STORE.maybe_rollup(), "stats": STORE.stats()}
+
+
 @app.get("/healthz")
 async def healthz():
     stale = time.time() - STATE["generated_at"] if STATE["generated_at"] else None
@@ -653,6 +715,13 @@ async def healthz():
 
 
 NO_STORE = {"Cache-Control": "no-store, must-revalidate", "Pragma": "no-cache"}
+
+
+@app.get("/history.js")
+async def historyjs():
+    return FileResponse(
+        STATIC_DIR / "history.js", media_type="application/javascript", headers=NO_STORE
+    )
 
 
 @app.get("/app.js")

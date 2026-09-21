@@ -249,6 +249,59 @@ networking/security decision rather than a configuration change here.
 
 ---
 
+## History: what is kept, and for how long
+
+Two tiers, in one SQLite file (`database:` in `config.yaml`):
+
+- **Raw rows**, pre-aggregated every `db_flush_s` (60s default), covering the
+  current day only.
+- **Daily rows**, one per machine, per endpoint and per model, kept forever.
+
+Just after midnight every finished day is collapsed into daily rows and its raw
+rows are deleted. A day of six machines costs a few kilobytes, so a year is a
+file you can email.
+
+Each daily row holds mean / peak / busy-percent GPU utilization, mean and peak
+memory, uptime percent and outage count; per endpoint, the tokens generated and
+prompted that day, KV-cache mean and peak, peak concurrency and restarts; per
+model, hours offered and — for Ollama — hours actually resident in VRAM, with
+peak VRAM.
+
+The **History** tab shows it: fleet totals, then one panel per machine with
+utilization (mean and peak), tokens per day and availability, then a table of
+every model seen. Today appears alongside the finished days, computed live from
+the raw rows, so the view is never a day behind.
+
+```
+GET /api/daily?days=30      # daily rows + today's partial + store stats
+GET /api/history/stats      # file size, row counts, day range
+POST /api/history/rollup    # force a rollup now (admin token)
+```
+
+Or just open the file:
+
+```sql
+sqlite3 /opt/vllm-fleet-dashboard/fleet-history.db \
+  "SELECT day, node, util_mean, util_peak, busy_pct, uptime_pct FROM daily_node ORDER BY day DESC LIMIT 20;"
+```
+
+### Catching short bursts
+
+`nvidia-smi` reports utilization over roughly the last second, so a dashboard
+polling every 5s would see about 20% of the timeline and miss a one-second
+embedding job most of the time — and a daily "peak" built from those samples
+would be fiction.
+
+So the agent doesn't rely on poll-time sampling. It runs `nvidia-smi` in a
+streaming loop (500ms by default) and keeps a rolling window, reporting **mean,
+peak and busy-percent** for that window on every scrape. A burst is captured
+whenever it happens, and both the live card and the daily rollup inherit that.
+Tune with `FLEET_SAMPLE_INTERVAL_MS`, `FLEET_SAMPLE_WINDOW_S` and
+`FLEET_BUSY_THRESHOLD` in the agent's unit file.
+
+Token counts never had this problem: they come from cumulative counters, so
+every token between two polls is counted regardless of when it was produced.
+
 ## Configuration
 
 `config.yaml` is the whole inventory. The fields that matter:
@@ -339,6 +392,8 @@ server/app.py                    polling, rate derivation, history, JSON API
 server/static/index.html         the page
 server/static/app.js             rendering, sparklines, copy buttons
 config.example.yaml              inventory template
+server/store.py                  SQLite history: raw rows, nightly rollup, reads
+server/static/history.js         the History tab
 deploy/install-dashboard.sh      installs the dashboard as a systemd service
 deploy/vllm-fleet-dashboard.service  the unit it installs
 deploy/Caddyfile.example         optional HTTPS + hostname in front of it
