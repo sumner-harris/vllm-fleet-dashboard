@@ -210,6 +210,25 @@ API exposes hostnames, ports, model names and load — no credentials and no way
 reach the vLLM servers through it. Treat the page as visible to anyone on the network
 you open the port to.
 
+### Updating every agent at once
+
+From the dashboard host:
+
+```bash
+bash tools/update-agents.sh --check     # versions only: HTTP, no SSH, no passwords
+bash tools/update-agents.sh             # update everything not on the current version
+bash tools/update-agents.sh h2001       # just the named machines
+```
+
+It reads the machine list from `/opt/vllm-fleet-dashboard/config.yaml`, so it never
+drifts from the dashboard. Each machine costs one SSH login and one sudo password,
+in a single session; machines already current are skipped without asking for
+either. Logins come from each node's `ssh_user` (or the top-level one), otherwise it
+asks. A clone with uncommitted changes is left alone, and a clone that has diverged
+from GitHub is reset only when every local commit is already on GitHub as an
+identical patch, with a backup branch kept. It finishes with a table of before/after
+versions, re-read over HTTP from the dashboard host.
+
 ### Updating
 
 Re-running the installer is the upgrade path — it stops the service, copies the new
