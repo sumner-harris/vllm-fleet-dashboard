@@ -453,7 +453,8 @@ def normalize_container(raw: dict) -> dict:
         key, _, value = str(item).partition("=")
         env[key] = value
 
-    is_vllm = (
+    is_router = any(os.path.basename(str(a)) == "vllm-router" for a in argv)
+    is_vllm = not is_router and (
         any(h in blob for h in VLLM_HINTS)
         or any(h in image for h in VLLM_HINTS)
         or any(k.startswith("VLLM_") for k in env)
@@ -518,6 +519,13 @@ def normalize_container(raw: dict) -> dict:
         "uptime_s": iso_age(started) if status == "running" else None,
         "restarts": to_num(raw.get("RestartCount"), 0),
         "network_mode": netmode,
+        "network_ips": [n["IPAddress"] for n in
+                        (dig(raw, "NetworkSettings", "Networks", default={}) or {}).values()
+                        if n and n.get("IPAddress")],
+        "worker_port": to_num(arg_port),
+        "worker_count": (to_num(argv_flag(argv, "--data-parallel-size-local")
+                             or argv_flag(argv, "--data-parallel-size") or 1)
+                         if "--data-parallel-multi-port-external-lb" in argv else 1),
         "ports": ports,
         "is_vllm": is_vllm,
         "engine": engine,
@@ -586,8 +594,19 @@ def iso_until(stamp: str | None) -> int | None:
 def candidate_servers(containers: list[dict]) -> list[tuple[int, dict | None, str, bool]]:
     """(port, container, engine, implicit) for every model server worth probing."""
     seen: dict[int, tuple[dict | None, str, bool]] = {}
+    # Explicit client port for engines behind a separate gateway, e.g.
+    # FLEET_VLLM_GATEWAYS=ergo-engine-1:8031. Resolve private IPs at each poll.
+    gateways = {}
+    for spec in os.getenv("FLEET_VLLM_GATEWAYS", "").split(","):
+        name, _, port = spec.strip().rpartition(":")
+        if name and port.isdigit() and 0 < int(port) <= 65535:
+            gateways[name] = int(port)
     for c in containers:
         if c["state"] != "running" or c.get("engine") not in ("vllm", "ollama"):
+            continue
+        if c["engine"] == "vllm" and c["name"] in gateways:
+            port = gateways[c["name"]]
+            seen[port] = (dict(c, behind_gateway=True), "vllm", False)
             continue
         for p in c["ports"]:
             port = p.get("host_port")
@@ -694,7 +713,7 @@ def blank_entry(port: int, container: dict | None, engine: str) -> dict:
     }
 
 
-def probe_vllm(port: int, container: dict | None, host: str = "127.0.0.1") -> dict:
+def probe_vllm(port: int, container: dict | None, host: str = "127.0.0.1", rank=None) -> dict:
     base = f"http://{host}:{port}"
     entry = blank_entry(port, container, "vllm")
     try:
@@ -714,7 +733,7 @@ def probe_vllm(port: int, container: dict | None, host: str = "127.0.0.1") -> di
         entry["error"] = str(exc)[:200]
 
     if entry["reachable"]:
-        metrics, metrics_error = fetch_metrics(port, host=host)
+        metrics, metrics_error = fetch_metrics(port, host=host, rank=rank)
         entry["metrics"] = metrics
         entry["metrics_error"] = metrics_error
         if not entry["models"] and metrics and metrics.get("_model_names"):
@@ -801,6 +820,38 @@ def probe_ollama(port: int, container: dict | None, host: str = "127.0.0.1") -> 
     return entry
 
 
+def probe_gateway_workers(port, container):
+    entry = blank_entry(port, container, "vllm")
+    base = container.get("worker_port")
+    count = container.get("worker_count") or 1
+    if not base or not container["network_ips"]:
+        entry["error"] = "Missing Docker network address or worker port"
+        return entry
+    workers = []
+    for rank in range(int(count)):
+        for host in container["network_ips"]:
+            worker = probe_vllm(base + rank, container, host, rank=rank)
+            if worker["reachable"]:
+                break
+        workers.append(worker)
+    entry["models"] = next((w["models"] for w in workers if w["models"]), [])
+    failures = [f"{w['port']}: {w['error']}" for w in workers if not w["reachable"]]
+    entry["reachable"] = not failures
+    entry["error"] = ", ".join(failures) or None
+    entry["metrics"] = None
+    errors = [f"{w['port']}: {w.get('metrics_error') or 'no recognized metrics'}"
+              for w in workers if not w.get("metrics")]
+    entry["metrics_error"] = ", ".join(errors) or None
+    if not errors:
+        metrics = {}
+        for key in WANTED_METRICS:
+            values = [w["metrics"][key] for w in workers if key in w["metrics"]]
+            if values:
+                metrics[key] = sum(values) / len(values) if key.endswith("_perc") else sum(values)
+        entry["metrics"] = metrics
+    return entry
+
+
 def collect_servers(containers: list[dict]) -> list[dict]:
     cands = candidate_servers(containers)
     if not cands:
@@ -810,6 +861,10 @@ def collect_servers(containers: list[dict]) -> list[dict]:
 
     def probe(item):
         port, container, engine, implicit = item
+        if container and container.get("behind_gateway"):
+            entry = probe_gateway_workers(port, container)
+            entry["bind_scope"], entry["listen_addrs"] = classify_bind(port, listens)
+            return entry
         run = probe_ollama if engine == "ollama" else probe_vllm
         entry = run(port, container)
         scope, addrs = classify_bind(port, listens)
@@ -889,10 +944,17 @@ WANTED_METRICS = {
 _SAMPLE_RE = re.compile(r"^(?P<name>[a-zA-Z_:][a-zA-Z0-9_:]*)(?P<labels>\{[^}]*\})?\s+(?P<value>[^\s]+)")
 
 
-def parse_prometheus(text: str) -> dict:
+def parse_prometheus(text: str, rank=None) -> dict:
     """Sum each wanted metric across label sets; also note the model_name label."""
     totals: dict[str, float] = {}
     model_names: list[str] = []
+    # If the frontend exports multiple engines for a metric, keep the local rank.
+    engines = {}
+    if rank is not None:
+        for sample in re.finditer(r'^(vllm:[\w:]+)\{([^}]+)\}', text, re.M):
+            label = re.search(r'\bengine="(\d+)"', sample[2])
+            if label:
+                engines.setdefault(sample[1], set()).add(label[1])
     for line in text.splitlines():
         line = line.strip()
         if not line or line.startswith("#"):
@@ -909,6 +971,10 @@ def parse_prometheus(text: str) -> dict:
             continue
         if value != value:  # NaN
             continue
+        if len(engines.get(name, ())) > 1:
+            label = re.search(r'\bengine="(\d+)"', m.group("labels") or "")
+            if label and label[1] != str(rank):
+                continue
         totals[name] = totals.get(name, 0.0) + value
         labels = m.group("labels") or ""
         lm = re.search(r'model_name="([^"]*)"', labels)
@@ -919,13 +985,13 @@ def parse_prometheus(text: str) -> dict:
     return totals
 
 
-def fetch_metrics(port: int, timeout: float = 2.5, host: str = "127.0.0.1") -> tuple[dict | None, str | None]:
+def fetch_metrics(port: int, timeout: float = 2.5, host: str = "127.0.0.1", rank=None) -> tuple[dict | None, str | None]:
     url = f"http://{host}:{port}/metrics"
     try:
         req = urllib.request.Request(url, headers={"Accept": "text/plain"})
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             body = resp.read().decode("utf-8", "replace")
-        return parse_prometheus(body), None
+        return parse_prometheus(body, rank), None
     except Exception as exc:
         return None, str(exc)[:200]
 
