@@ -12,9 +12,33 @@ install -d "$DEST"
 install -m 0755 "$HERE/spark_agent.py" "$DEST/spark_agent.py"
 
 UNIT=/etc/systemd/system/vllm-fleet-agent.service
+
+# Re-running this script is the upgrade path, so settings added to the unit by
+# hand (FLEET_VLLM_GATEWAYS, FLEET_VLLM_PORTS, FLEET_OLLAMA_PORTS, a token...)
+# must survive it. Keep every active Environment= line from the existing unit.
+KEEP=""
+if [ -f "$UNIT" ]; then
+  KEEP="$(grep -E '^[[:space:]]*Environment=' "$UNIT" || true)"
+  if [ -n "$TOKEN" ]; then   # a token given now replaces the old one
+    KEEP="$(printf '%s\n' "$KEEP" | grep -v 'FLEET_AGENT_TOKEN=' || true)"
+  fi
+fi
+
 sed "s|--port 9900|--port ${PORT}|" "$HERE/vllm-fleet-agent.service" > "$UNIT"
 if [ -n "$TOKEN" ]; then
   sed -i "s|# Environment=FLEET_AGENT_TOKEN=change-me|Environment=FLEET_AGENT_TOKEN=${TOKEN}|" "$UNIT"
+fi
+# don't re-add anything the new template already sets
+if [ -n "$KEEP" ]; then
+  KEEP="$(printf '%s\n' "$KEEP" | grep -vxF -f <(grep -E '^[[:space:]]*Environment=' "$UNIT" || true) || true)"
+fi
+if [ -n "$KEEP" ]; then
+  # insert the preserved lines right after [Service]
+  TMP="$(mktemp)"
+  awk -v keep="$KEEP" '{ print } /^\[Service\]/ { print keep }' "$UNIT" > "$TMP" && cat "$TMP" > "$UNIT"
+  rm -f "$TMP"
+  echo "Kept existing settings:"
+  printf '%s\n' "$KEEP" | sed 's/^/  /'
 fi
 
 systemctl daemon-reload
