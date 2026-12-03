@@ -26,7 +26,8 @@ from fastapi import FastAPI, Header, HTTPException, Query
 
 from .store import HistoryStore
 
-SERVER_VERSION = "1.6.0"
+SERVER_VERSION = "1.7.0"
+EXPECTED_AGENT_VERSION = "1.6.0"   # the agent this server release ships with
 from fastapi.responses import FileResponse, JSONResponse
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -53,6 +54,27 @@ DEFAULTS = {
 # --------------------------------------------------------------------------
 
 
+API_LABELS = {"openai": "OpenAI-compatible", "anthropic": "Anthropic Messages"}
+
+
+def normalize_apis(raw) -> list[dict]:
+    """{openai: 8031, anthropic: {port: 8032, label: "..."}} -> ordered list."""
+    out = []
+    if not isinstance(raw, dict):
+        return out
+    for proto, spec in raw.items():
+        proto = str(proto).strip().lower()
+        port = spec.get("port") if isinstance(spec, dict) else spec
+        label = spec.get("label") if isinstance(spec, dict) else None
+        try:
+            port = int(port)
+        except (TypeError, ValueError):
+            continue
+        out.append({"protocol": proto, "port": port,
+                    "label": label or API_LABELS.get(proto, proto)})
+    return out
+
+
 def load_config() -> dict:
     if not CONFIG_PATH.exists():
         raise SystemExit(
@@ -73,6 +95,9 @@ def load_config() -> dict:
                 "agent_token": node.get("agent_token") or raw.get("agent_token") or "",
                 "public_host": node.get("public_host") or node["host"],
                 "note": node.get("note") or "",
+                # One engine reachable through several protocol front-ends, e.g.
+                # {openai: 8031, anthropic: 8032}. Advertised on one row, counted once.
+                "apis": normalize_apis(node.get("apis")),
                 # Optional label per port: {8031: "OpenAI Responses/Chat"}. Shown on
                 # the endpoint row itself rather than crammed into the machine note.
                 "port_labels": {
@@ -107,6 +132,7 @@ if CONFIG.get("database"):
             flush_every_s=float(CONFIG.get("db_flush_s", 60)),
             keep_raw_days=int(CONFIG.get("keep_raw_days", 0)),
         )
+        STORE.counters_source = lambda: STATE["prev_counters"]
         print(f"[history] {CONFIG['database']} "
               f"(flush {CONFIG.get('db_flush_s', 60)}s, keep raw {CONFIG.get('keep_raw_days', 0)}d)")
     except Exception as exc:
@@ -135,6 +161,17 @@ STATE: dict[str, Any] = {
 }
 for n in CONFIG["nodes"]:
     STATE["history"][n["name"]] = deque(maxlen=CONFIG["history_points"])
+
+
+def restore_counters() -> None:
+    """Last flushed counter readings, so the interval across a restart is counted."""
+    if STORE is None:
+        return
+    names = {n["name"] for n in CONFIG["nodes"]}
+    saved = {k: v for k, v in STORE.load_counters().items() if k.split("|")[0] in names}
+    STATE["prev_counters"].update(saved)
+    if saved:
+        print(f"[history] restored {len(saved)} counter readings from the last flush")
 
 
 def restore_history() -> None:
@@ -228,48 +265,80 @@ async def fetch_direct(client: httpx.AsyncClient, node: dict) -> dict:
     }
 
 
+COUNTER_KEYS = (
+    "vllm:generation_tokens_total",
+    "vllm:prompt_tokens_total",
+    "vllm:e2e_request_latency_seconds_sum",
+    "vllm:e2e_request_latency_seconds_count",
+    "vllm:time_to_first_token_seconds_sum",
+    "vllm:time_to_first_token_seconds_count",
+)
+
+
+def counter_delta(cur, prev):
+    """Increase of a monotonic counter since the last reading, Prometheus-style.
+
+    A counter that went *down* means the process restarted and began again from
+    zero, so everything it holds now is new work. Discarding the interval —
+    which is what a plain `cur >= prev` guard does — throws those tokens away.
+    """
+    if cur is None or prev is None:
+        return None
+    return cur - prev if cur >= prev else cur
+
+
 def derive_endpoint(node: dict, entry: dict, now: float) -> dict:
     """Turn one vLLM endpoint's raw metrics into display-ready numbers."""
     metrics = entry.get("metrics") or {}
-    key = f"{node['name']}|{entry['port']}"
-    prev = STATE["prev_counters"].get(key)
+    base_key = f"{node['name']}|{entry['port']}"
 
-    prompt = metrics.get("vllm:prompt_tokens_total")
-    gen = metrics.get("vllm:generation_tokens_total")
-    e2e_sum = metrics.get("vllm:e2e_request_latency_seconds_sum")
-    e2e_count = metrics.get("vllm:e2e_request_latency_seconds_count")
-    ttft_sum = metrics.get("vllm:time_to_first_token_seconds_sum")
-    ttft_count = metrics.get("vllm:time_to_first_token_seconds_count")
+    # One counter stream per data-parallel worker when the agent reports them,
+    # otherwise one stream for the endpoint. Each is differenced on its own, so
+    # one worker restarting cannot erase or cancel out the others' work.
+    streams = []
+    if entry.get("workers"):
+        for w in entry["workers"]:
+            streams.append((f"{base_key}|w{w['rank']}", w.get("counters") or {}))
+    elif metrics:
+        streams.append((base_key, {k: metrics.get(k) for k in COUNTER_KEYS}))
 
-    gen_tps = prompt_tps = None
+    # A stream with no previous reading is normally a baseline: its counter holds
+    # the process's whole lifetime, which must not land on today. The exception
+    # is a process that started within the last few polls — then every token in
+    # its counter is new work, and skipping it would miss its first interval.
+    fresh_window = max(30.0, 3.0 * float(CONFIG["poll_interval_s"]))
+    up = entry.get("uptime_s")
+    started_recently = up is not None and up <= fresh_window
+
+    deltas: dict[str, float | None] = {k: None for k in COUNTER_KEYS}
+    dts = []
+    for skey, counters in streams:
+        prev = STATE["prev_counters"].get(skey)
+        if prev is None and started_recently and any(v is not None for v in counters.values()):
+            prev = {"ts": now - (up or 0.0), **{k: 0.0 for k in COUNTER_KEYS}}
+        if prev and now > prev.get("ts", now):
+            dts.append(now - prev["ts"])
+            for k in COUNTER_KEYS:
+                d = counter_delta(counters.get(k), prev.get(k))
+                if d is not None:
+                    deltas[k] = (deltas[k] or 0.0) + d
+        if any(v is not None for v in counters.values()):
+            # an unreachable worker keeps its last reading, so the gap it was
+            # away for is counted when it comes back
+            STATE["prev_counters"][skey] = {"ts": now, **counters}
+    dt = max(dts) if dts else None
+
+    gen_delta = deltas["vllm:generation_tokens_total"]
+    prompt_delta = deltas["vllm:prompt_tokens_total"]
+    gen_tps = round(gen_delta / dt, 1) if gen_delta is not None and dt else None
+    prompt_tps = round(prompt_delta / dt, 1) if prompt_delta is not None and dt else None
     avg_latency_s = ttft_s = None
-    if prev and now > prev["ts"]:
-        dt = now - prev["ts"]
-        if gen is not None and prev.get("gen") is not None and gen >= prev["gen"]:
-            gen_tps = round((gen - prev["gen"]) / dt, 1)
-        if prompt is not None and prev.get("prompt") is not None and prompt >= prev["prompt"]:
-            prompt_tps = round((prompt - prev["prompt"]) / dt, 1)
-        if (
-            e2e_count is not None
-            and prev.get("e2e_count") is not None
-            and e2e_count > prev["e2e_count"]
-        ):
-            avg_latency_s = round(
-                (e2e_sum - prev["e2e_sum"]) / (e2e_count - prev["e2e_count"]), 2
-            )
-        if (
-            ttft_count is not None
-            and prev.get("ttft_count") is not None
-            and ttft_count > prev["ttft_count"]
-        ):
-            ttft_s = round((ttft_sum - prev["ttft_sum"]) / (ttft_count - prev["ttft_count"]), 3)
-
-    if metrics:
-        STATE["prev_counters"][key] = {
-            "ts": now, "prompt": prompt, "gen": gen,
-            "e2e_sum": e2e_sum, "e2e_count": e2e_count,
-            "ttft_sum": ttft_sum, "ttft_count": ttft_count,
-        }
+    n_e2e = deltas["vllm:e2e_request_latency_seconds_count"]
+    if n_e2e:
+        avg_latency_s = round((deltas["vllm:e2e_request_latency_seconds_sum"] or 0) / n_e2e, 2)
+    n_ttft = deltas["vllm:time_to_first_token_seconds_count"]
+    if n_ttft:
+        ttft_s = round((deltas["vllm:time_to_first_token_seconds_sum"] or 0) / n_ttft, 3)
 
     cache = metrics.get("vllm:gpu_cache_usage_perc")
     if cache is None:
@@ -336,11 +405,64 @@ def derive_endpoint(node: dict, entry: dict, now: float) -> dict:
         "preemptions": metrics.get("vllm:num_preemptions_total"),
         "gen_tps": gen_tps,
         "prompt_tps": prompt_tps,
+        # exact counter increases this poll — what the history store sums, so
+        # daily totals never depend on how regular the polling was
+        "gen_delta": gen_delta,
+        "prompt_delta": prompt_delta,
+        "auth_required": bool(entry.get("auth_required")),
         "avg_latency_s": avg_latency_s,
         "ttft_s": ttft_s,
         "metrics_error": entry.get("metrics_error"),
         "has_metrics": bool(metrics),
     }
+
+
+def _shq(text: str) -> str:
+    """Single-quote for a POSIX shell."""
+    return "'" + text.replace("'", "'\\''") + "'"
+
+
+def build_access(node: dict, ep: dict, api: dict) -> dict:
+    """Copy-ready URL and a sample request that is correct for this protocol."""
+    host, port = node["public_host"], api["port"]
+    model = ep["models"][0] if ep.get("models") else "MODEL"
+    proto = api["protocol"]
+    if proto == "anthropic":
+        base = f"http://{host}:{port}"
+        body = json.dumps({"model": model, "max_tokens": 256,
+                           "messages": [{"role": "user", "content": "hi"}]})
+        curl = (f"curl {base}/v1/messages -H 'content-type: application/json' "
+                f"-H 'anthropic-version: 2023-06-01' -d {_shq(body)}")
+    else:  # openai and anything OpenAI-shaped
+        base = f"http://{host}:{port}/v1"
+        body = json.dumps({"model": model,
+                           "messages": [{"role": "user", "content": "hi"}]})
+        curl = (f"curl {base}/chat/completions -H 'Content-Type: application/json' "
+                f"-d {_shq(body)}")
+    target = f"{node['ssh_user']}@{host}" if node.get("ssh_user") else host
+    return {"protocol": proto, "label": api["label"], "port": port, "base_url": base,
+            "curl": curl, "tunnel_cmd": f"ssh -N -L {port}:localhost:{port} {target}",
+            "local_url": base.replace(f"http://{host}:", "http://localhost:")}
+
+
+def attach_apis(node: dict, endpoints: list[dict]) -> list[dict]:
+    """Fold protocol front-ends for one engine into a single row.
+
+    Several ports onto the same engine must be one endpoint, or the same model
+    and the same tokens appear twice.
+    """
+    apis = node.get("apis") or []
+    if not apis:
+        return endpoints
+    ports = {a["port"] for a in apis}
+    primary = next((e for e in endpoints if e["port"] in ports), None)
+    if primary is None:
+        vllm = [e for e in endpoints if e["engine"] == "vllm"]
+        primary = vllm[0] if len(vllm) == 1 else None
+    if primary is None:
+        return endpoints
+    primary["access_apis"] = [build_access(node, primary, a) for a in apis]
+    return [e for e in endpoints if e is primary or e["port"] not in ports]
 
 
 def derive_node(node: dict, snapshot: dict | None, error: str | None, now: float) -> dict:
@@ -357,10 +479,10 @@ def derive_node(node: dict, snapshot: dict | None, error: str | None, now: float
             "last_seen": STATE["nodes"].get(node["name"], {}).get("last_seen"),
         }
 
-    endpoints = [
+    endpoints = attach_apis(node, [
         derive_endpoint(node, e, now)
         for e in (snapshot.get("servers") or snapshot.get("vllm") or [])
-    ]
+    ])
     web_uis = []
     for w in (snapshot.get("web_uis") or []):
         port = w.get("port")
@@ -632,6 +754,7 @@ async def poll_loop() -> None:
 async def startup() -> None:
     global _task
     restore_history()
+    restore_counters()
     _task = asyncio.create_task(poll_loop())
 
 
@@ -650,6 +773,7 @@ async def api_fleet(history: bool = True):
     payload = {
         "title": CONFIG["title"],
         "server_version": SERVER_VERSION,
+        "expected_agent_version": EXPECTED_AGENT_VERSION,
         "generated_at": STATE["generated_at"],
         "poll_interval_s": CONFIG["poll_interval_s"],
         "poll_ms": STATE["poll_ms"],

@@ -155,6 +155,9 @@ td.num,th.num{text-align:right;font-variant-numeric:tabular-nums}
 }
 .ep .mid{font-size:13px;font-weight:560;word-break:break-word;line-height:1.3}
 .ep .r2{font-size:11.5px;color:var(--muted);margin-top:4px;word-break:break-word}
+.apiline{display:flex;align-items:center;gap:8px;margin-top:6px;flex-wrap:wrap}
+.apiline .apiname{font-size:12px;font-weight:560;color:var(--ink-2);min-width:136px}
+.apihint{font-size:11px}
 .portlabel{
   font-size:11px;color:var(--ink-2);background:var(--surface-2);border:1px solid var(--border);
   border-radius:5px;padding:2px 7px;flex:none;white-space:nowrap
@@ -260,7 +263,7 @@ svg.hchart{display:block;width:100%;height:64px;overflow:visible;touch-action:no
 #tip .tt{color:var(--muted);font-size:11px;margin-bottom:2px}
 #tip .tv{font-variant-numeric:tabular-nums}
 #footPoll.mismatch{color:var(--ink-2)}
-#footPoll.mismatch::after{content:" — agent/dashboard versions differ"}
+#footPoll.mismatch::after{content:" — some agents are not on the version this dashboard ships with"}
 footer{margin-top:26px;color:var(--muted);font-size:11.5px;display:flex;gap:14px;flex-wrap:wrap}
 .err{color:var(--crit)}
 .hidden{display:none!important}

@@ -39,7 +39,7 @@ from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-AGENT_VERSION = "1.5.0"
+AGENT_VERSION = "1.6.0"
 CACHE_TTL = 2.0  # seconds; collapses dashboard polls into one collection
 
 # Continuous GPU sampling. nvidia-smi's utilization figure covers only about the
@@ -713,12 +713,31 @@ def blank_entry(port: int, container: dict | None, engine: str) -> dict:
     }
 
 
+COUNTER_KEYS = (
+    "vllm:generation_tokens_total",
+    "vllm:prompt_tokens_total",
+    "vllm:e2e_request_latency_seconds_sum",
+    "vllm:e2e_request_latency_seconds_count",
+    "vllm:time_to_first_token_seconds_sum",
+    "vllm:time_to_first_token_seconds_count",
+)
+
+
 def probe_vllm(port: int, container: dict | None, host: str = "127.0.0.1", rank=None) -> dict:
+    """Liveness and model names from /v1/models; token counts from /metrics.
+
+    The two are deliberately independent. With API keys enabled, /v1/models
+    answers 401 to the agent (which sends no key) while authenticated users keep
+    generating tokens. If a refused /v1/models stopped the /metrics scrape, those
+    real tokens would never be counted. vLLM's key guards /v1 routes, not
+    /metrics, so any server that *answers* gets its counters read.
+    """
     base = f"http://{host}:{port}"
     entry = blank_entry(port, container, "vllm")
+    answered = False
     try:
         payload = http_json(f"{base}/v1/models")
-        entry["reachable"] = True
+        entry["reachable"] = answered = True
         for item in (payload or {}).get("data", []) or []:
             entry["models"].append(
                 {
@@ -728,14 +747,24 @@ def probe_vllm(port: int, container: dict | None, host: str = "127.0.0.1", rank=
                 }
             )
     except urllib.error.HTTPError as exc:
-        entry["error"] = f"HTTP {exc.code} on /v1/models"
+        answered = True
+        entry["http_status"] = exc.code
+        if exc.code in (401, 403):
+            entry["reachable"] = True          # up, just keyed
+            entry["auth_required"] = True
+        else:
+            entry["error"] = f"HTTP {exc.code} on /v1/models"
     except Exception as exc:
         entry["error"] = str(exc)[:200]
 
-    if entry["reachable"]:
+    if answered:
         metrics, metrics_error = fetch_metrics(port, host=host, rank=rank)
         entry["metrics"] = metrics
         entry["metrics_error"] = metrics_error
+        if metrics and not entry["reachable"]:
+            # e.g. a gateway that 404s /v1/models but serves /metrics: it is
+            # working, and its counters must keep being read
+            entry["reachable"] = True
         if not entry["models"] and metrics and metrics.get("_model_names"):
             for name in metrics["_model_names"]:
                 entry["models"].append({"id": name, "from": "metrics"})
@@ -835,6 +864,19 @@ def probe_gateway_workers(port, container):
                 break
         workers.append(worker)
     entry["models"] = next((w["models"] for w in workers if w["models"]), [])
+    entry["auth_required"] = any(w.get("auth_required") for w in workers)
+    # Per-worker counters. Summing before differencing hides a single worker's
+    # restart (its counter resets, the sum drops, the interval is lost or partly
+    # subtracted); the server differences each worker on its own instead.
+    entry["workers"] = [
+        {
+            "rank": rank,
+            "port": w["port"],
+            "reachable": w["reachable"],
+            "counters": {k: (w.get("metrics") or {}).get(k) for k in COUNTER_KEYS},
+        }
+        for rank, w in enumerate(workers)
+    ]
     failures = [f"{w['port']}: {w['error']}" for w in workers if not w["reachable"]]
     entry["reachable"] = not failures
     entry["error"] = ", ".join(failures) or None

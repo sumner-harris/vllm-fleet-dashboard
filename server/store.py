@@ -18,6 +18,7 @@ depending on a poll happening to land on one.
 
 from __future__ import annotations
 
+import json
 import os
 import sqlite3
 import threading
@@ -109,6 +110,11 @@ class HistoryStore:
         self.last_flush = 0.0
         self.last_rollup_day = self._meta_get("last_rollup_day", "")
         self.error = ""
+        # Set by the server: returns the latest counter readings. Saved with
+        # every flush, in the same transaction, so that after any restart —
+        # clean or a crash — the first delta starts exactly where the stored
+        # totals stop. Nothing counted twice, nothing skipped.
+        self.counters_source = None
 
     # ---------------- meta ----------------
 
@@ -168,11 +174,13 @@ class HistoryStore:
                 )
                 es["polls"] += 1
                 es["up"] += 1 if e["reachable"] else 0
-                # tok/s over the interval recovers the exact counter delta
-                if e.get("gen_tps"):
-                    es["gen"] += e["gen_tps"] * interval_s
-                if e.get("prompt_tps"):
-                    es["prompt"] += e["prompt_tps"] * interval_s
+                # The exact counter increase for this poll. (Rate x configured
+                # interval undercounts whenever a poll runs long, which a fleet
+                # with 5s timeouts will do.)
+                if e.get("gen_delta"):
+                    es["gen"] += e["gen_delta"]
+                if e.get("prompt_delta"):
+                    es["prompt"] += e["prompt_delta"]
                 if e.get("kv_cache_pct") is not None:
                     es["kv"].append(e["kv_cache_pct"])
                 if e.get("requests_running") is not None:
@@ -227,7 +235,7 @@ class HistoryStore:
                         "prompt_tokens,kv_mean,kv_peak,req_peak,restarts) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
                         (ts, name, port, e["polls"] * interval, e["engine"],
                          1 if e["up"] * 2 >= e["polls"] else 0,
-                         round(e["gen"], 1), round(e["prompt"], 1), _mean(e["kv"]), _peak(e["kv"]),
+                         e["gen"], e["prompt"], _mean(e["kv"]), _peak(e["kv"]),
                          _peak(e["req"]), e["restarts"]),
                     )
                 for (name, port, model), m in acc["models"].items():
@@ -237,6 +245,8 @@ class HistoryStore:
                         (ts, name, port, m["served"] * interval, m["engine"], model,
                          m["served"], m["resident"], _peak(m["vram"])),
                     )
+                if self.counters_source is not None:
+                    self._meta_set("prev_counters", json.dumps(self.counters_source()))
                 self._db.commit()
             self.error = ""
         except Exception as exc:
@@ -319,8 +329,8 @@ class HistoryStore:
                     " VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
                     (day, node, port, rs[-1]["engine"],
                      round(up / covered * 100, 2) if covered else None,
-                     round(sum(r["gen_tokens"] or 0 for r in rs), 1),
-                     round(sum(r["prompt_tokens"] or 0 for r in rs), 1),
+                     sum(r["gen_tokens"] or 0 for r in rs),
+                     sum(r["prompt_tokens"] or 0 for r in rs),
                      _mean([r["kv_mean"] for r in rs]), _peak([r["kv_peak"] for r in rs]),
                      _peak([r["req_peak"] for r in rs]),
                      max((r["restarts"] or 0) for r in rs), round(covered, 1)),
@@ -355,6 +365,14 @@ class HistoryStore:
             for table in ("node_samples", "endpoint_samples", "model_samples"):
                 db.execute(f"DELETE FROM {table} WHERE ts < ?", (cutoff,))
             db.commit()
+
+    def load_counters(self) -> dict:
+        try:
+            with self._lock:
+                raw = self._meta_get("prev_counters", "")
+            return json.loads(raw) if raw else {}
+        except Exception:
+            return {}
 
     # ---------------- reads ----------------
 

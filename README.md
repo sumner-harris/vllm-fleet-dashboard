@@ -302,6 +302,35 @@ Tune with `FLEET_SAMPLE_INTERVAL_MS`, `FLEET_SAMPLE_WINDOW_S` and
 Token counts never had this problem: they come from cumulative counters, so
 every token between two polls is counted regardless of when it was produced.
 
+## Token accounting
+
+Daily token totals are exact for everything a scraper can observe. What that
+means precisely:
+
+- **Counter resets count.** When a server or one data-parallel worker restarts,
+  its counter starts again from zero; the tokens it has produced since are new
+  work and are counted (Prometheus `increase()` semantics). Each DP worker is
+  differenced separately, so one restarting can't cancel out the others.
+- **Poll timing doesn't matter.** The store sums exact counter increases, never
+  rate × configured interval, so slow or irregular polls lose nothing.
+- **Restarts and crashes of the dashboard lose nothing.** The last counter
+  readings are saved in the same transaction as the rows they produced, so after
+  any restart the first increase starts exactly where the stored totals stop.
+- **API keys don't stop counting.** A `/v1/models` refused with 401 marks the
+  server "API key required", not down, and `/metrics` is still read.
+- **One engine is counted once**, however many protocol doors it has (`apis:`).
+- **A server that starts after monitoring began** has its first interval counted;
+  one that was already running starts from its first reading, so its lifetime
+  history isn't dumped onto today.
+
+The one thing no scraper can count: tokens a process generates between the last
+scrape and the moment it dies — that counter is gone with the process. At a 5s
+poll that's at most a few seconds of one worker's output per crash.
+
+`tools/test_accounting.py` checks all of this against ground truth and exits
+non-zero on any difference; `tools/test_agent_http.py` covers keyed servers and
+per-worker counters over real HTTP. Run both before changing counting code.
+
 ## Configuration
 
 `config.yaml` is the whole inventory. The fields that matter:

@@ -336,6 +336,7 @@ function endpointRow(e, nodeName) {
     bits.push(`${e.restarts} restart${e.restarts === 1 ? "" : "s"}`);
   if (!isOllama && e.max_model_len) bits.push("ctx " + fmtCompact(e.max_model_len));
   if (!isOllama && e.tensor_parallel_size > 1) bits.push("TP " + e.tensor_parallel_size);
+  if (e.auth_required) bits.push("API key required");
   if (!e.reachable && e.error) bits.push(e.error.slice(0, 70));
   if (bits.length) row.appendChild(el("div", "r2", bits.join(" · ")));
 
@@ -393,6 +394,29 @@ function endpointRow(e, nodeName) {
     r3.appendChild(metric("e2e", e.avg_latency_s ? fmt1(e.avg_latency_s) + "s" : "–"));
     r3.appendChild(metric("TTFT", e.ttft_s ? fmt1(e.ttft_s * 1000) + "ms" : "–"));
     row.appendChild(r3);
+  }
+
+  // One engine behind several protocol front-ends: a line per door, each with
+  // its own URL and a sample request that is right for that protocol.
+  if (e.access_apis && e.access_apis.length) {
+    const head = el("div", "r4");
+    head.appendChild(el("span", "accessbadge " + (e.on_network ? "net" : "local"),
+      e.on_network ? "network" : "local only"));
+    head.appendChild(el("span", "dim apihint",
+      e.access_apis.length > 1 ? "same model, pick the API your client speaks" : ""));
+    row.appendChild(head);
+    e.access_apis.forEach((a) => {
+      const line = el("div", "apiline");
+      line.appendChild(el("span", "apiname", a.label));
+      line.appendChild(el("code", "url", e.on_network ? a.base_url : a.local_url));
+      line.appendChild(el("span", "spacer"));
+      if (!e.on_network) line.appendChild(copyBtn("tunnel", a.tunnel_cmd, a.tunnel_cmd));
+      line.appendChild(copyBtn("URL", e.on_network ? a.base_url : a.local_url, a.label + " base URL"));
+      if (e.models.length) line.appendChild(copyBtn("model id", e.models[0], e.models[0]));
+      line.appendChild(copyBtn("curl", a.curl, "A ready-to-run " + a.label + " request"));
+      row.appendChild(line);
+    });
+    return row;
   }
 
   // Access: what actually works from where the reader is sitting.
@@ -592,7 +616,8 @@ function render(data) {
   $("#subtitle").textContent =
     `${f.nodes_total} machines · ${f.endpoints_total} vLLM endpoints · polling every ${data.poll_interval_s}s`;
   const agents = [...new Set(data.nodes.map((n) => n.agent_version).filter(Boolean))].sort();
-  const behind = agents.filter((v) => v !== data.server_version);
+  const want = data.expected_agent_version || data.server_version;
+  const behind = agents.filter((v) => v !== want);
   $("#footPoll").textContent =
     `last poll ${fmtAgo(data.generated_at)} · took ${data.poll_ms} ms · ` +
     `${(data.fleet_history || []).length} history points · dashboard ${data.server_version || "?"}` +
