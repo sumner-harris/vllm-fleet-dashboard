@@ -309,6 +309,7 @@ function endpointRow(e, nodeName) {
   const r1 = el("div", "r1");
   r1.appendChild(el("span", "portbadge", ":" + e.port));
   r1.appendChild(el("span", "enginebadge " + (e.engine || "vllm"), ENGINE_LABEL[e.engine] || "vLLM"));
+  if (e.label) r1.appendChild(el("span", "portlabel", e.label));
   const label = e.models.length
     ? e.models.join(", ")
     : isOllama ? "nothing resident" : "no model reported";
@@ -547,7 +548,9 @@ function renderTable(data) {
       const tr = el("tr");
       tr.appendChild(el("td", null, i === 0 ? n.name : ""));
       tr.appendChild(el("td", "mono", i === 0 ? n.public_host : ""));
-      tr.appendChild(el("td", "num port", e ? String(e.port) : "–"));
+      const ptd = el("td", "num port", e ? String(e.port) : "–");
+      if (e && e.label) ptd.appendChild(el("div", "dim", e.label));
+      tr.appendChild(ptd);
       const mtd = el("td", "model", e && e.models.length ? e.models.join(", ") : "—");
       if (e && e.engine === "ollama" && e.available_count)
         mtd.appendChild(el("div", "dim", `+${e.available_count} available`));

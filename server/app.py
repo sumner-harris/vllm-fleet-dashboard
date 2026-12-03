@@ -26,7 +26,7 @@ from fastapi import FastAPI, Header, HTTPException, Query
 
 from .store import HistoryStore
 
-SERVER_VERSION = "1.5.0"
+SERVER_VERSION = "1.6.0"
 from fastapi.responses import FileResponse, JSONResponse
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -73,6 +73,13 @@ def load_config() -> dict:
                 "agent_token": node.get("agent_token") or raw.get("agent_token") or "",
                 "public_host": node.get("public_host") or node["host"],
                 "note": node.get("note") or "",
+                # Optional label per port: {8031: "OpenAI Responses/Chat"}. Shown on
+                # the endpoint row itself rather than crammed into the machine note.
+                "port_labels": {
+                    int(k): str(v)
+                    for k, v in (node.get("port_labels") or {}).items()
+                    if str(k).strip().isdigit()
+                },
                 # so copied tunnel commands are paste-ready
                 "ssh_user": node.get("ssh_user") or raw.get("ssh_user") or "",
                 # Used when a node has no agent: probe these vLLM ports directly.
@@ -288,6 +295,7 @@ def derive_endpoint(node: dict, entry: dict, now: float) -> dict:
         "port": entry["port"],
         "engine": engine,
         "engine_version": entry.get("engine_version"),
+        "label": (node.get("port_labels") or {}).get(port),
         "bind_scope": scope,
         "listen_addrs": entry.get("listen_addrs") or [],
         "on_network": on_network,
