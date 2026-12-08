@@ -289,9 +289,10 @@ function renderSummary(data) {
     const gpus = (data.nodes || []).filter((n) => inRole(n) && n.status !== "offline")
       .flatMap((n) => n.gpus || []);
     const busy = gpus.filter((g) => (g.util_gpu_pct ?? 0) >= 10).length;
-    const peak = Math.max(0, ...gpus.map((g) => g.util_peak_pct ?? g.util_gpu_pct ?? 0));
+    const bs = gpus.map((g) => g.busy_pct).filter((v) => v !== null && v !== undefined);
     tile("GPUs in use", `${busy}`, ` / ${gpus.length}`, "at 10% utilization or more, last 12 s");
-    tile("Highest GPU peak", fmt1(peak), "%", "any GPU, last 12 s");
+    tile("Busy", bs.length ? fmt1(bs.reduce((a, v) => a + v, 0) / bs.length) : "–", "%",
+      "share of the last 12 s the GPUs were working, averaged");
     return;
   }
 

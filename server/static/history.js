@@ -257,7 +257,11 @@ function renderHistory(payload) {
     uptime: nodeRows.length
       ? nodeRows.reduce((a, r) => a + (r.uptime_pct || 0), 0) / nodeRows.length : null,
     outages: nodeRows.reduce((a, r) => a + (r.outages || 0), 0),
-    peak: Math.max(0, ...nodeRows.map((r) => r.util_peak || 0)),
+    // Time the GPUs were actually working. A peak saturates at 100% on the
+    // first prompt; busy time grows with real use and compares across periods.
+    busyH: nodeRows.reduce((a, r) => a + (r.busy_pct == null ? 0
+      : (r.busy_pct / 100) * (r.covered_s || 0)), 0) / 3600,
+    seenH: nodeRows.reduce((a, r) => a + (r.busy_pct == null ? 0 : (r.covered_s || 0)), 0) / 3600,
   };
   const fleetTokens = days.map((d) =>
     epRows.filter((r) => r.day === d).reduce((a, r) => a + (r.gen_tokens || 0), 0));
@@ -283,7 +287,14 @@ function renderHistory(payload) {
     `${fmtCompact(totals.prompt)} prompt tokens in`);
   tile("Mean uptime", totals.uptime === null ? "–" : fmt1(totals.uptime), "%",
     `${fmtInt(totals.outages)} outage${totals.outages === 1 ? "" : "s"} recorded`);
-  tile("Highest GPU peak", fmt1(totals.peak), "%", "across every machine and day");
+  // Under an hour of data (a fresh install) reads in minutes, not "0 hours".
+  const hrs = (h) => (h < 1 ? [String(Math.round(h * 60)), " machine-min"]
+    : [h < 10 ? fmt1(h) : fmtCompact(h), " machine-hours"]);
+  const [bv, bu] = hrs(totals.busyH);
+  const sv = hrs(totals.seenH);
+  tile("GPU busy time", bv, bu,
+    totals.seenH ? `${fmt1(totals.busyH / totals.seenH * 100)}% of ${sv[0]}${sv[1].replace("machine-", "")} observed`
+      : "no GPU data yet");
   tile("Machines with data", String(new Set(nodeRows.map((r) => r.node)).size), null,
     `${new Set(modelRows.map((r) => r.model)).size} distinct models seen`);
   top.appendChild(tiles);
