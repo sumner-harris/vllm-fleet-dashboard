@@ -10,3 +10,5 @@ nodes:
   - {name: zgx-02,   host: 127.0.0.1, agent_port: 19905, public_host: 192.168.1.112, note: "HP ZGX"}
   - {name: train-01, host: 127.0.0.1, agent_port: 19906, public_host: 192.168.1.121, note: "training"}
   - {name: viz-01,   host: 127.0.0.1, agent_port: 19907, public_host: 192.168.1.122, note: "graphics"}
+  - {name: h200-01,  host: 127.0.0.1, agent_port: 19908, public_host: 192.168.1.131, note: "8 GPUs"}
+  - {name: big-16,   host: 127.0.0.1, agent_port: 19909, public_host: 192.168.1.132, note: "16 GPUs"}

@@ -486,6 +486,8 @@ function endpointList(node) {
   return wrap;
 }
 
+const GPU_COL_MAX = 8;
+
 function nodeCard(node, history) {
   const c = el("div", "card node");
   if (node.status === "offline") c.classList.add("off");
@@ -520,9 +522,24 @@ function nodeCard(node, history) {
 
   const body = el("div", "body");
 
+  // Columns of at most 8 GPUs; a machine with more gets a double-width card
+  // instead of one very tall card beside two half-empty ones.
+  const ngpu = (node.gpus || []).length;
+  const gcols = Math.min(3, Math.ceil(ngpu / GPU_COL_MAX));
+  const gwrap = el("div", "gpus");
+  if (gcols > 1) {
+    c.classList.add("wide");
+    gwrap.style.setProperty("--gcols", String(gcols));
+  }
+  body.appendChild(gwrap);
+
   (node.gpus || []).forEach((g) => {
+    const blk = el("div", "gpublock");
+    gwrap.appendChild(blk);
     const line = el("div", "gpuline");
-    line.appendChild(el("span", "gname", g.name || `GPU ${g.index}`));
+    // Many identical GPUs: lead with the index so a row can be told apart.
+    line.appendChild(el("span", "gname", ngpu > 1
+      ? `GPU ${g.index} · ${(g.name || "").replace(/^NVIDIA /, "")}` : (g.name || `GPU ${g.index}`)));
     const bits = [];
     if (g.temp_c !== null && g.temp_c !== undefined) bits.push(`${fmtInt(g.temp_c)}°C`);
     if (g.power_w) bits.push(`${fmtInt(g.power_w)} W`);
@@ -530,10 +547,10 @@ function nodeCard(node, history) {
     if (node.role === "compute" && g.busy_pct !== null && g.busy_pct !== undefined)
       bits.push(`busy ${fmtInt(g.busy_pct)}% · peak ${fmtInt(g.util_peak_pct ?? g.util_gpu_pct ?? 0)}%`);
     if (bits.length) line.appendChild(el("span", "gmeta", bits.join(" · ")));
-    body.appendChild(line);
-    body.appendChild(meterRow("Memory", g.memory_used_pct,
+    blk.appendChild(line);
+    blk.appendChild(meterRow("Memory", g.memory_used_pct,
       `${gib(g.memory_used_mib)} / ${gib(g.memory_total_mib)}`));
-    body.appendChild(meterRow("Compute", g.util_gpu_pct,
+    blk.appendChild(meterRow("Compute", g.util_gpu_pct,
       g.util_gpu_pct === null || g.util_gpu_pct === undefined ? "–" : fmt1(g.util_gpu_pct) + "%", "ok"));
   });
 

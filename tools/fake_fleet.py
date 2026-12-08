@@ -98,6 +98,10 @@ FLEET = [
          servers=[]),                       # model training
     dict(port=19907, host="viz-01", gpu="NVIDIA RTX 6000 Ada", mem=49140, unified=False,
          servers=[], idle=True),            # graphics box, mostly idle
+    dict(port=19908, host="h200-01", gpu="NVIDIA H200 NVL", mem=143771, unified=False,
+         servers=[], ngpu=8),               # 8 GPUs: one column, normal width
+    dict(port=19909, host="big-16", gpu="NVIDIA H100 SXM", mem=81559, unified=False,
+         servers=[], ngpu=16),              # 16 GPUs: double-width card, 2 x 8
 ]
 
 
@@ -165,16 +169,16 @@ def snapshot(node):
         host_memory={"total_mib": node["mem"], "available_mib": node["mem"] - mem_used,
                      "used_mib": mem_used, "used_pct": round(mem_used / node["mem"] * 100, 1)},
         unified_memory=node["unified"],
-        gpus=[dict(index=0, uuid="GPU-fake", name=node["gpu"],
+        gpus=[dict(index=k, uuid=f"GPU-fake-{k}", name=node["gpu"],
                    memory_total_mib=node["mem"], memory_used_mib=round(mem_used),
                    memory_free_mib=round(node["mem"] - mem_used),
                    memory_used_pct=round(mem_used / node["mem"] * 100, 1),
-                   util_gpu_pct=round(util, 1), util_mem_pct=round(util * 0.7, 1),
+                   util_gpu_pct=round(max(0.0, min(100.0, util + 9 * math.sin(k))), 1), util_mem_pct=round(util * 0.7, 1),
                    util_peak_pct=round(min(100.0, util * 1.3 + 4), 1),
                    busy_pct=round(min(100.0, util * 1.1), 1),
                    temp_c=round(48 + util * 0.28, 1), power_w=round(60 + util * 1.5, 1),
                    power_limit_w=240, clock_sm_mhz=1400,
-                   source="nvidia-smi", unified_memory=node["unified"], memory_source="host-unified" if node["unified"] else "nvidia-smi")],
+                   source="nvidia-smi", unified_memory=node["unified"], memory_source="host-unified" if node["unified"] else "nvidia-smi") for k in range(node.get("ngpu", 1))],
         gpu_error=None, docker_error=None, containers=containers,
         servers=vllm, vllm=vllm, web_uis=web_uis)
 

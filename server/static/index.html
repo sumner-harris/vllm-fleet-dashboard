@@ -119,6 +119,15 @@ h1{font-size:18px;font-weight:650;margin:0;letter-spacing:-.01em}
 .chip.warn{color:var(--ink-2)} .chip.warn svg{fill:var(--warn)}
 .chip.crit{color:var(--crit)} .chip.crit svg{fill:var(--crit)}
 .chip.mute svg{fill:var(--muted)}
+.gpus{display:grid;grid-template-columns:repeat(var(--gcols,1),minmax(0,1fr));column-gap:22px;
+  grid-template-rows:repeat(8,auto);grid-auto-flow:column}
+.node:not(.wide) .gpus{grid-template-rows:none;grid-auto-flow:row}
+.gpublock{min-width:0;margin-bottom:6px}
+.node.wide{grid-column:span 2}
+@media (max-width:940px){
+  .node.wide{grid-column:auto}
+  .node.wide .gpus{grid-template-columns:minmax(0,1fr);grid-template-rows:none;grid-auto-flow:row}
+}
 .gpuline{display:flex;align-items:baseline;gap:8px;flex-wrap:wrap;margin:2px 0 4px}
 .gpuline .gname{font-size:12.5px;font-weight:560}
 .gpuline .gmeta{font-size:11.5px;color:var(--muted);font-variant-numeric:tabular-nums}
