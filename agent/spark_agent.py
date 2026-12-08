@@ -39,7 +39,7 @@ from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-AGENT_VERSION = "1.6.0"
+AGENT_VERSION = "1.7.0"
 CACHE_TTL = 2.0  # seconds; collapses dashboard polls into one collection
 
 # Continuous GPU sampling. nvidia-smi's utilization figure covers only about the
@@ -240,14 +240,89 @@ class GpuSampler:
         self._proc: subprocess.Popen | None = None
         self._started = False
         self._error: str | None = None
+        self._last_reading = 0.0
+        self._t_start = 0.0
+        self.source: str | None = None
 
     def start(self) -> None:
         if self._started:
             return
         self._started = True
+        self._t_start = time.time()
         threading.Thread(target=self._run, daemon=True, name="gpu-sampler").start()
 
+    def _record(self, idx: int, util: float, mem: float | None) -> None:
+        now = time.time()
+        with self._lock:
+            ring = self._ring.setdefault(int(idx), deque())
+            ring.append((now, float(util), float(mem or 0)))
+            cutoff = now - RING_SECONDS
+            while ring and ring[0][0] < cutoff:
+                ring.popleft()
+            self._last_reading = now
+
     def _run(self) -> None:
+        # NVML first: the library nvidia-smi itself sits on. No subprocess, no
+        # pipe buffering, microseconds per read. nvidia-smi streaming is the
+        # fallback for a box where the library can't be loaded.
+        if self._run_nvml():
+            return
+        self._run_smi()
+
+    def _run_nvml(self) -> bool:
+        import ctypes
+        try:
+            lib = ctypes.CDLL("libnvidia-ml.so.1")
+        except OSError:
+            return False
+
+        class Util(ctypes.Structure):
+            _fields_ = [("gpu", ctypes.c_uint), ("memory", ctypes.c_uint)]
+
+        class Mem(ctypes.Structure):
+            _fields_ = [("total", ctypes.c_ulonglong), ("free", ctypes.c_ulonglong),
+                        ("used", ctypes.c_ulonglong)]
+
+        try:
+            init = getattr(lib, "nvmlInit_v2", None) or lib.nvmlInit
+            count_fn = getattr(lib, "nvmlDeviceGetCount_v2", None) or lib.nvmlDeviceGetCount
+            handle_fn = (getattr(lib, "nvmlDeviceGetHandleByIndex_v2", None)
+                         or lib.nvmlDeviceGetHandleByIndex)
+            if init() != 0:
+                return False
+            n = ctypes.c_uint(0)
+            if count_fn(ctypes.byref(n)) != 0 or n.value == 0:
+                return False
+            handles = []
+            for i in range(n.value):
+                h = ctypes.c_void_p()
+                if handle_fn(ctypes.c_uint(i), ctypes.byref(h)) == 0:
+                    handles.append((i, h))
+        except Exception:
+            return False
+        if not handles:
+            return False
+
+        self.source = "nvml"
+        self._error = None
+        step = SAMPLE_INTERVAL_MS / 1000.0
+        while True:
+            t0 = time.time()
+            got = 0
+            for i, h in handles:
+                u = Util()
+                if lib.nvmlDeviceGetUtilizationRates(h, ctypes.byref(u)) != 0:
+                    continue
+                m = Mem()
+                # Unified-memory boards (GB10) answer NOT_SUPPORTED here: fine.
+                mem = m.used / 1048576 if lib.nvmlDeviceGetMemoryInfo(h, ctypes.byref(m)) == 0 else None
+                self._record(i, u.gpu, mem)
+                got += 1
+            self._error = None if got else "NVML returned no utilization readings"
+            time.sleep(max(0.05, step - (time.time() - t0)))
+
+    def _run_smi(self) -> None:
+        self.source = "nvidia-smi"
         while True:
             if not shutil.which("nvidia-smi"):
                 self._error = "nvidia-smi not on PATH"
@@ -256,18 +331,24 @@ class GpuSampler:
                 "nvidia-smi",
                 "--query-gpu=index,utilization.gpu,memory.used",
                 "--format=csv,noheader,nounits",
-                f"-lms{SAMPLE_INTERVAL_MS}",
+                # The long form: "-lms500" is rejected outright ("not recognized"),
+                # which is how the sampler silently never ran before 1.7.0.
+                f"--loop-ms={SAMPLE_INTERVAL_MS}",
             ]
+            # nvidia-smi holds its output in a block buffer when writing to a
+            # pipe; stdbuf asks for line-at-a-time so timestamps are real.
+            if shutil.which("stdbuf"):
+                cmd = ["stdbuf", "-oL"] + cmd
             try:
                 self._proc = subprocess.Popen(
-                    cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, bufsize=1
+                    cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, bufsize=1
                 )
             except Exception as exc:
                 self._error = f"sampler failed to start: {exc}"
                 time.sleep(30)
                 continue
 
-            self._error = None
+            lines = 0
             try:
                 for line in self._proc.stdout:  # type: ignore[union-attr]
                     cells = [c.strip() for c in line.split(",")]
@@ -276,15 +357,20 @@ class GpuSampler:
                     idx, util, mem = to_num(cells[0]), to_num(cells[1]), to_num(cells[2])
                     if idx is None or util is None:
                         continue
-                    now = time.time()
-                    with self._lock:
-                        ring = self._ring.setdefault(int(idx), deque())
-                        ring.append((now, float(util), float(mem or 0)))
-                        cutoff = now - RING_SECONDS
-                        while ring and ring[0][0] < cutoff:
-                            ring.popleft()
+                    self._record(int(idx), util, mem)
+                    lines += 1
+                    self._error = None
             except Exception as exc:
                 self._error = f"sampler read error: {exc}"
+            if not lines:
+                # Exited without a single reading: say why instead of retrying silently.
+                err = ""
+                try:
+                    err = (self._proc.stderr.read() or "").strip()  # type: ignore[union-attr]
+                except Exception:
+                    pass
+                self._error = "nvidia-smi sampler exited: " + (err.splitlines()[0] if err else
+                                                              f"code {self._proc.poll()}")[:160]
             time.sleep(5)  # nvidia-smi died (driver reload?) — restart it
 
     def window(self, index: int, seconds: float = SAMPLE_WINDOW_S) -> dict | None:
@@ -311,7 +397,13 @@ class GpuSampler:
 
     @property
     def error(self) -> str | None:
-        return self._error
+        if self._error:
+            return self._error
+        # Started a while ago and still nothing: never let that pass silently.
+        if self._started and time.time() - self._last_reading > 30 and self._t_start \
+                and time.time() - self._t_start > 30:
+            return "GPU sampler has produced no readings"
+        return None
 
 
 SAMPLER = GpuSampler()
@@ -362,6 +454,7 @@ def collect_gpus() -> dict:
         "host_memory": hmem,
         "unified": unified,
         "sampler_error": SAMPLER.error,
+        "sampler_source": SAMPLER.source,
     }
 
 
@@ -1085,6 +1178,7 @@ def build_snapshot() -> dict:
         "gpus": gpu_info["gpus"],
         "gpu_error": gpu_info["gpu_error"],
         "sampler_error": gpu_info.get("sampler_error"),
+        "sampler_source": gpu_info.get("sampler_source"),
         "docker_error": docker_error,
         "containers": containers,
         "servers": servers,

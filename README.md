@@ -311,9 +311,15 @@ polling every 5s would see about 20% of the timeline and miss a one-second
 embedding job most of the time — and a daily "peak" built from those samples
 would be fiction.
 
-So the agent doesn't rely on poll-time sampling. It runs `nvidia-smi` in a
-streaming loop (500ms by default) and keeps a rolling window, reporting **mean,
-peak and busy-percent** for that window on every scrape. A burst is captured
+So the agent doesn't rely on poll-time sampling. It reads the GPUs every 500 ms
+through NVML (the driver library behind `nvidia-smi`; it falls back to streaming
+`nvidia-smi --loop-ms` where the library can't be loaded) and keeps a rolling
+window, reporting **mean, peak and busy-percent** for that window on every scrape.
+If no readings arrive, the agent reports `sampler_error` instead of going quiet.
+
+Agents before 1.7.0 passed `-lms500` to `nvidia-smi`, which rejects it, so their
+sampler never ran and no busy % was stored. The History tab estimates those days
+from mean utilization × time and labels the tile when it does. A burst is captured
 whenever it happens, and both the live card and the daily rollup inherit that.
 Tune with `FLEET_SAMPLE_INTERVAL_MS`, `FLEET_SAMPLE_WINDOW_S` and
 `FLEET_BUSY_THRESHOLD` in the agent's unit file.

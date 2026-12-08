@@ -27,7 +27,7 @@ from fastapi import FastAPI, Header, HTTPException, Query
 from .store import HistoryStore
 
 SERVER_VERSION = "1.8.0"
-EXPECTED_AGENT_VERSION = "1.6.0"   # the agent this server release ships with
+EXPECTED_AGENT_VERSION = "1.7.0"   # the agent this server release ships with
 from fastapi.responses import FileResponse, JSONResponse
 
 BASE_DIR = Path(__file__).resolve().parent

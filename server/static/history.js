@@ -259,9 +259,16 @@ function renderHistory(payload) {
     outages: nodeRows.reduce((a, r) => a + (r.outages || 0), 0),
     // Time the GPUs were actually working. A peak saturates at 100% on the
     // first prompt; busy time grows with real use and compares across periods.
-    busyH: nodeRows.reduce((a, r) => a + (r.busy_pct == null ? 0
-      : (r.busy_pct / 100) * (r.covered_s || 0)), 0) / 3600,
-    seenH: nodeRows.reduce((a, r) => a + (r.busy_pct == null ? 0 : (r.covered_s || 0)), 0) / 3600,
+    // Days recorded before agent 1.7.0 have no busy %: the sampler never ran.
+    // Those are estimated from mean utilization × time, and the tile says so.
+    busyH: nodeRows.reduce((a, r) => {
+      const pct = r.busy_pct ?? r.util_mean;
+      return a + (pct == null ? 0 : (pct / 100) * (r.covered_s || 0));
+    }, 0) / 3600,
+    seenH: nodeRows.reduce((a, r) =>
+      a + ((r.busy_pct ?? r.util_mean) == null ? 0 : (r.covered_s || 0)), 0) / 3600,
+    estH: nodeRows.reduce((a, r) =>
+      a + (r.busy_pct == null && r.util_mean != null ? (r.covered_s || 0) : 0), 0) / 3600,
   };
   const fleetTokens = days.map((d) =>
     epRows.filter((r) => r.day === d).reduce((a, r) => a + (r.gen_tokens || 0), 0));
@@ -293,7 +300,9 @@ function renderHistory(payload) {
   const [bv, bu] = hrs(totals.busyH);
   const sv = hrs(totals.seenH);
   tile("GPU busy time", bv, bu,
-    totals.seenH ? `${fmt1(totals.busyH / totals.seenH * 100)}% of ${sv[0]}${sv[1].replace("machine-", "")} observed`
+    totals.seenH ? `${fmt1(totals.busyH / totals.seenH * 100)}% of ${sv[0]}${sv[1].replace("machine-", "")} observed` +
+      (totals.estH ? ` · ${totals.estH >= totals.seenH - 0.01 ? "all" : fmt1(totals.estH / totals.seenH * 100) + "%"}` +
+        " estimated from utilization (agents before 1.7.0)" : "")
       : "no GPU data yet");
   tile("Machines with data", String(new Set(nodeRows.map((r) => r.node)).size), null,
     `${new Set(modelRows.map((r) => r.model)).size} distinct models seen`);
