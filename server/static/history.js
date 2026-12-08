@@ -214,9 +214,12 @@ function renderHistory(payload) {
   const root = $("#history");
   root.innerHTML = "";
 
-  const nodeRows = [...payload.nodes, ...((payload.today && payload.today.nodes) || [])];
-  const epRows = [...payload.endpoints, ...((payload.today && payload.today.endpoints) || [])];
-  const modelRows = [...payload.models, ...((payload.today && payload.today.models) || [])];
+  // The machine switch applies here too, by each machine's current role.
+  const keep = ROLE === "all" ? null : roleNames();
+  const mine = (rows) => (keep ? rows.filter((r) => keep.has(r.node)) : rows);
+  const nodeRows = mine([...payload.nodes, ...((payload.today && payload.today.nodes) || [])]);
+  const epRows = mine([...payload.endpoints, ...((payload.today && payload.today.endpoints) || [])]);
+  const modelRows = mine([...payload.models, ...((payload.today && payload.today.models) || [])]);
   const days = dayRange(nodeRows);
   const todayStr = (payload.today && payload.today.nodes[0] && payload.today.nodes[0].day) || "";
 
@@ -285,7 +288,7 @@ function renderHistory(payload) {
     `${new Set(modelRows.map((r) => r.model)).size} distinct models seen`);
   top.appendChild(tiles);
   top.appendChild(barChart(days, fleetTokens, {
-    title: "Generation tokens per day · whole fleet", label: "tokens", fmt: fmtCompact,
+    title: "Generation tokens per day · " + (ROLE === "all" ? "whole fleet" : ROLE === "llm" ? "LLM machines" : "GPU-compute machines"), label: "tokens", fmt: fmtCompact,
     right: `${fmtCompact(fleetTokens[fleetTokens.length - 1] || 0)} today so far`,
   }));
   root.appendChild(top);

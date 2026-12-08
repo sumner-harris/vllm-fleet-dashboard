@@ -93,6 +93,11 @@ FLEET = [
          servers=[(8000, "Qwen/Qwen3-32B", "vllm-qwen3", 0),
                   (8001, "openai/gpt-oss-20b", "vllm-gptoss", 2)],
          ollama=(11434, []), webui=8080),   # idle Ollama: nothing resident
+    # No LLM server at all: these show under "GPU compute" with no config change.
+    dict(port=19906, host="train-01", gpu="NVIDIA H100 NVL", mem=95830, unified=False,
+         servers=[]),                       # model training
+    dict(port=19907, host="viz-01", gpu="NVIDIA RTX 6000 Ada", mem=49140, unified=False,
+         servers=[], idle=True),            # graphics box, mostly idle
 ]
 
 
@@ -101,6 +106,8 @@ def snapshot(node):
     seed = sum(ord(c) for c in node["host"])
     rnd = random.Random(int(t / 7) + seed)
     util = max(0.0, min(100.0, 42 + 34 * math.sin(t / 47 + seed) + rnd.uniform(-7, 7)))
+    if node.get("idle"):
+        util = max(0.0, rnd.uniform(-3, 6))
     mem_used = node["mem"] * (0.55 + 0.16 * math.sin(t / 90 + seed / 3))
 
     vllm, containers = [], []
@@ -163,9 +170,11 @@ def snapshot(node):
                    memory_free_mib=round(node["mem"] - mem_used),
                    memory_used_pct=round(mem_used / node["mem"] * 100, 1),
                    util_gpu_pct=round(util, 1), util_mem_pct=round(util * 0.7, 1),
+                   util_peak_pct=round(min(100.0, util * 1.3 + 4), 1),
+                   busy_pct=round(min(100.0, util * 1.1), 1),
                    temp_c=round(48 + util * 0.28, 1), power_w=round(60 + util * 1.5, 1),
                    power_limit_w=240, clock_sm_mhz=1400,
-                   source="nvidia-smi", unified_memory=True, memory_source="host-unified")],
+                   source="nvidia-smi", unified_memory=node["unified"], memory_source="host-unified" if node["unified"] else "nvidia-smi")],
         gpu_error=None, docker_error=None, containers=containers,
         servers=vllm, vllm=vllm, web_uis=web_uis)
 

@@ -26,7 +26,7 @@ from fastapi import FastAPI, Header, HTTPException, Query
 
 from .store import HistoryStore
 
-SERVER_VERSION = "1.7.0"
+SERVER_VERSION = "1.8.0"
 EXPECTED_AGENT_VERSION = "1.6.0"   # the agent this server release ships with
 from fastapi.responses import FileResponse, JSONResponse
 
@@ -46,6 +46,9 @@ DEFAULTS = {
     "database": "./fleet-history.db",  # long-term daily history; "" disables it
     "db_flush_s": 60,               # how often raw pre-aggregated rows are written
     "keep_raw_days": 0,             # 0 = discard raw rows once the day is rolled up
+    # A machine whose LLM server disappears is flagged for this long, then it is
+    # treated as a GPU-compute machine. No config edit needed either way.
+    "llm_grace_hours": 24,
 }
 
 
@@ -73,6 +76,15 @@ def normalize_apis(raw) -> list[dict]:
         out.append({"protocol": proto, "port": port,
                     "label": label or API_LABELS.get(proto, proto)})
     return out
+
+
+def parse_expect(v):
+    """expect_llm: true / false / auto (or absent)."""
+    if v is None or (isinstance(v, str) and v.strip().lower() in ("", "auto")):
+        return None
+    if isinstance(v, str):
+        return v.strip().lower() in ("true", "yes", "on", "1")
+    return bool(v)
 
 
 def load_config() -> dict:
@@ -110,9 +122,11 @@ def load_config() -> dict:
                 # Used when a node has no agent: probe these vLLM ports directly.
                 "vllm_ports": [int(p) for p in (node.get("vllm_ports") or [])],
                 "agent": node.get("agent", True),
-                # False for a machine that intentionally serves nothing right now —
-                # it stays "online" instead of being flagged for a missing server.
-                "expect_vllm": bool(node.get("expect_vllm", True)),
+                # None (default) = decide from what is running; True = always an
+                # LLM server, flag it when none is found; False = never flag.
+                # expect_vllm is the older name for the same key.
+                "expect_llm": parse_expect(
+                    node.get("expect_llm", node.get("expect_vllm"))),
             }
         )
     if not nodes:
@@ -156,6 +170,7 @@ STATE: dict[str, Any] = {
     "history": {},      # name -> deque of samples
     "fleet_history": deque(maxlen=CONFIG["history_points"]),
     "prev_counters": {},  # "node|port" -> {ts, prompt, gen, e2e_sum, e2e_count, ...}
+    "llm_seen": {},     # name -> last time an LLM server (vLLM or Ollama) was present
     "generated_at": 0.0,
     "poll_ms": 0,
 }
@@ -174,6 +189,31 @@ def restore_counters() -> None:
         print(f"[history] restored {len(saved)} counter readings from the last flush")
 
 
+def restore_llm_seen() -> None:
+    """When each machine last had an LLM server, so a restart doesn't forget
+    that one has just gone missing. The history database already holds it."""
+    names = {n["name"] for n in CONFIG["nodes"]}
+    if STORE is not None:
+        for name, ts in STORE.last_llm_seen().items():
+            if name in names:
+                STATE["llm_seen"][name] = max(ts, STATE["llm_seen"].get(name, 0))
+
+
+def node_role(node: dict, has_llm: bool, now: float) -> tuple[str, bool]:
+    """('llm' | 'compute', llm_missing). Decided from what runs on the machine."""
+    if has_llm:
+        return "llm", False
+    expect = node["expect_llm"]
+    if expect is True:
+        return "llm", True
+    if expect is False:
+        return "compute", False
+    seen = STATE["llm_seen"].get(node["name"])
+    if seen and now - seen <= float(CONFIG["llm_grace_hours"]) * 3600:
+        return "llm", True
+    return "compute", False
+
+
 def restore_history() -> None:
     path = CONFIG.get("history_file")
     if not path:
@@ -185,6 +225,8 @@ def restore_history() -> None:
         blob = json.loads(f.read_text())
     except Exception:
         return
+    for name, ts in (blob.get("llm_seen") or {}).items():
+        STATE["llm_seen"][name] = max(float(ts), STATE["llm_seen"].get(name, 0))
     for name, points in (blob.get("nodes") or {}).items():
         if name in STATE["history"]:
             STATE["history"][name].extend(points[-CONFIG["history_points"]:])
@@ -201,6 +243,7 @@ def persist_history() -> None:
                 {
                     "nodes": {k: list(v) for k, v in STATE["history"].items()},
                     "fleet": list(STATE["fleet_history"]),
+                    "llm_seen": STATE["llm_seen"],
                 }
             )
         )
@@ -465,13 +508,25 @@ def attach_apis(node: dict, endpoints: list[dict]) -> list[dict]:
     return [e for e in endpoints if e is primary or e["port"] not in ports]
 
 
+def fmt_hours(s: float) -> str:
+    h = s / 3600
+    if h < 1:
+        return f"{max(1, round(s / 60))} min"
+    if h < 48:
+        return f"{round(h)} h"
+    return f"{round(h / 24)} days"
+
+
 def derive_node(node: dict, snapshot: dict | None, error: str | None, now: float) -> dict:
     if snapshot is None:
+        role, _ = node_role(node, False, now)
         return {
             "name": node["name"],
             "host": node["host"],
             "public_host": node["public_host"],
             "note": node["note"],
+            "role": role,
+            "llm_last_seen": STATE["llm_seen"].get(node["name"]),
             "status": "offline",
             "status_reason": error or "agent unreachable",
             "endpoints": [],
@@ -527,11 +582,19 @@ def derive_node(node: dict, snapshot: dict | None, error: str | None, now: float
         problems.append(
             "vLLM not answering on port " + ", ".join(str(e["port"]) for e in down)
         )
-    if not endpoints and node["expect_vllm"]:
-        problems.append("no vLLM server found on this node")
+    if endpoints:
+        STATE["llm_seen"][node["name"]] = now
+    role, llm_missing = node_role(node, bool(endpoints), now)
+    if llm_missing:
+        seen = STATE["llm_seen"].get(node["name"])
+        msg = "no LLM server (vLLM or Ollama) found on this node"
+        if seen and node["expect_llm"] is None:
+            msg += (f" — last seen {fmt_hours(now - seen)} ago; listed as GPU compute "
+                    f"after {fmt_hours(float(CONFIG['llm_grace_hours']) * 3600)} without one")
+        problems.append(msg)
 
     status = "online"
-    if (not endpoints and node["expect_vllm"]) or down or (
+    if llm_missing or down or (
         snapshot.get("gpu_error") and not no_agent
     ):
         status = "degraded"
@@ -543,7 +606,8 @@ def derive_node(node: dict, snapshot: dict | None, error: str | None, now: float
         "host": node["host"],
         "public_host": node["public_host"],
         "note": node["note"],
-        "idle_ok": not node["expect_vllm"],
+        "role": role,
+        "llm_last_seen": STATE["llm_seen"].get(node["name"]),
         "status": status,
         "status_reason": "; ".join(problems) if problems else "",
         "hostname": snapshot.get("hostname"),
@@ -660,10 +724,18 @@ async def poll_once() -> None:
 
     online = [n for n in STATE["nodes"].values() if n["status"] != "offline"]
     utils = [n["gpu_util_pct"] for n in online if n.get("gpu_util_pct") is not None]
+
+    def role_util(role: str):
+        u = [n["gpu_util_pct"] for n in online
+             if n.get("role") == role and n.get("gpu_util_pct") is not None]
+        return round(sum(u) / len(u), 1) if u else None
+
     STATE["fleet_history"].append(
         {
             "t": int(now),
             "u": round(sum(utils) / len(utils), 1) if utils else None,
+            "ul": role_util("llm"),
+            "uc": role_util("compute"),
             "g": round(fleet_tps, 1),
             "n": len(online),
         }
@@ -678,8 +750,8 @@ async def poll_once() -> None:
             print(f"[history] record failed: {exc}")
 
 
-def fleet_summary() -> dict:
-    nodes = list(STATE["nodes"].values())
+def fleet_summary(role: str | None = None) -> dict:
+    nodes = [n for n in STATE["nodes"].values() if role is None or n.get("role") == role]
     online = [n for n in nodes if n["status"] != "offline"]
     gpus = [g for n in online for g in n.get("gpus") or []]
     endpoints = [e for n in online for e in n["endpoints"]]
@@ -755,6 +827,7 @@ async def startup() -> None:
     global _task
     restore_history()
     restore_counters()
+    restore_llm_seen()
     _task = asyncio.create_task(poll_loop())
 
 
@@ -778,6 +851,8 @@ async def api_fleet(history: bool = True):
         "poll_interval_s": CONFIG["poll_interval_s"],
         "poll_ms": STATE["poll_ms"],
         "fleet": fleet_summary(),
+        # The same summary for each half of the view switch.
+        "fleet_by_role": {"llm": fleet_summary("llm"), "compute": fleet_summary("compute")},
         "nodes": [STATE["nodes"][n] for n in order if n in STATE["nodes"]],
     }
     if history:

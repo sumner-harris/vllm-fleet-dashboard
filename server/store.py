@@ -366,6 +366,23 @@ class HistoryStore:
                 db.execute(f"DELETE FROM {table} WHERE ts < ?", (cutoff,))
             db.commit()
 
+    def last_llm_seen(self) -> dict:
+        """node -> last time any LLM endpoint was recorded on it (epoch seconds)."""
+        out: dict = {}
+        try:
+            with self._lock:
+                for r in self._db.execute(
+                        "SELECT node, MAX(day) AS d FROM daily_endpoint GROUP BY node"):
+                    # end of that day: it was seen at some point during it
+                    end = datetime.strptime(r["d"], "%Y-%m-%d") + timedelta(days=1)
+                    out[r["node"]] = min(end.timestamp(), time.time())
+                for r in self._db.execute(
+                        "SELECT node, MAX(ts) AS t FROM endpoint_samples GROUP BY node"):
+                    out[r["node"]] = max(float(r["t"]), out.get(r["node"], 0))
+        except Exception:
+            pass
+        return out
+
     def load_counters(self) -> dict:
         try:
             with self._lock:

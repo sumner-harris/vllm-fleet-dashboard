@@ -225,6 +225,11 @@ function sparkline(points, opts = {}) {
 
 let LAST = null;
 let VIEW = localStorage.getItem("fleet.view") || "cards";
+let ROLE = (() => { try { return localStorage.getItem("fleet.role") || "all"; } catch { return "all"; } })();
+// Which machines the switch shows. A machine's role comes from the server:
+// "llm" while a vLLM or Ollama server runs on it, "compute" otherwise.
+const inRole = (n) => ROLE === "all" || n.role === ROLE;
+const roleNames = () => new Set(((LAST && LAST.nodes) || []).filter(inRole).map((n) => n.name));
 const openRows = new Set();
 
 function nodeStatusKind(n) {
@@ -234,7 +239,8 @@ function nodeStatusKind(n) {
 }
 
 function renderSummary(data) {
-  const f = data.fleet;
+  const f = ROLE === "all" ? data.fleet : ((data.fleet_by_role || {})[ROLE] || data.fleet);
+  const compute = ROLE === "compute";
   $("#title").textContent = data.title || "vLLM Fleet";
   $("#heroNum").textContent = f.nodes_online;
   $("#heroOf").textContent = ` / ${f.nodes_total}`;
@@ -244,10 +250,13 @@ function renderSummary(data) {
   if (f.nodes_offline) note.appendChild(statusChip("crit", `${f.nodes_offline} unreachable`));
   else if (f.nodes_degraded) note.appendChild(statusChip("warn", `${f.nodes_degraded} degraded`));
   else note.appendChild(statusChip("good", "all healthy"));
-  note.appendChild(el("span", "dim", `${f.gpus} GPU${f.gpus === 1 ? "" : "s"} · ${f.endpoints_live}/${f.endpoints_total} vLLM up`));
+  note.appendChild(el("span", "dim", compute
+    ? `${f.gpus} GPU${f.gpus === 1 ? "" : "s"}`
+    : `${f.gpus} GPU${f.gpus === 1 ? "" : "s"} · ${f.endpoints_live}/${f.endpoints_total} LLM endpoints up`));
 
   const fh = data.fleet_history || [];
-  const utilPts = fh.map((p) => ({ t: p.t, v: p.u }));
+  const ukey = ROLE === "llm" ? "ul" : ROLE === "compute" ? "uc" : "u";
+  const utilPts = fh.map((p) => ({ t: p.t, v: p[ukey] }));
   const tpsPts = fh.map((p) => ({ t: p.t, v: p.g }));
 
   const tiles = $("#tiles");
@@ -275,6 +284,16 @@ function renderSummary(data) {
     meterRow("", f.gpu_mem_used_pct, (f.gpu_mem_used_pct ?? 0).toFixed(0) + "%"),
     memTile.lastChild
   );
+
+  if (compute) {
+    const gpus = (data.nodes || []).filter((n) => inRole(n) && n.status !== "offline")
+      .flatMap((n) => n.gpus || []);
+    const busy = gpus.filter((g) => (g.util_gpu_pct ?? 0) >= 10).length;
+    const peak = Math.max(0, ...gpus.map((g) => g.util_peak_pct ?? g.util_gpu_pct ?? 0));
+    tile("GPUs in use", `${busy}`, ` / ${gpus.length}`, "at 10% utilization or more, last 12 s");
+    tile("Highest GPU peak", fmt1(peak), "%", "any GPU, last 12 s");
+    return;
+  }
 
   const reachFoot = f.endpoints_local_only
     ? `${f.endpoints_networked} on the network · ${f.endpoints_local_only} local only`
@@ -460,8 +479,7 @@ function endpointList(node) {
   if (!node.endpoints.length) {
     wrap.appendChild(el("div", "ep dim",
       node.status === "offline" ? "No data — node unreachable."
-        : node.idle_ok ? "No model loaded right now — machine is up and idle."
-        : "No vLLM server detected on this node."));
+        : "No LLM server found on this node."));
     return wrap;
   }
   node.endpoints.forEach((e) => wrap.appendChild(endpointRow(e, node.name)));
@@ -474,7 +492,9 @@ function nodeCard(node, history) {
 
   const head = el("div", "head");
   const idcol = el("div");
-  idcol.appendChild(el("div", "name", node.name));
+  const nm = el("div", "name", node.name);
+  if (ROLE === "all") nm.appendChild(el("span", "roletag", node.role === "compute" ? "GPU compute" : "LLM"));
+  idcol.appendChild(nm);
   const hostline = el("div", "host", node.public_host + (node.note ? " · " + node.note : ""));
   idcol.appendChild(hostline);
   head.appendChild(idcol);
@@ -507,6 +527,8 @@ function nodeCard(node, history) {
     if (g.temp_c !== null && g.temp_c !== undefined) bits.push(`${fmtInt(g.temp_c)}°C`);
     if (g.power_w) bits.push(`${fmtInt(g.power_w)} W`);
     if (g.unified_memory) bits.push("unified memory");
+    if (node.role === "compute" && g.busy_pct !== null && g.busy_pct !== undefined)
+      bits.push(`busy ${fmtInt(g.busy_pct)}% · peak ${fmtInt(g.util_peak_pct ?? g.util_gpu_pct ?? 0)}%`);
     if (bits.length) line.appendChild(el("span", "gmeta", bits.join(" · ")));
     body.appendChild(line);
     body.appendChild(meterRow("Memory", g.memory_used_pct,
@@ -526,7 +548,10 @@ function nodeCard(node, history) {
     title: "GPU utilization",
     unit: "%",
     max: 100,
-    right: node.status === "offline" ? "" : (node.gen_tps ? `${fmt1(node.gen_tps)} tok/s now` : "idle"),
+    right: node.status === "offline" ? ""
+      : node.role === "compute"
+        ? (node.gpu_util_pct ? `${fmt1(node.gpu_util_pct)}% now` : "idle")
+        : (node.gen_tps ? `${fmt1(node.gen_tps)} tok/s now` : "idle"),
   }));
 
   if ((node.web_uis || []).length) {
@@ -553,20 +578,35 @@ function nodeCard(node, history) {
   }
 
   c.appendChild(body);
-  c.appendChild(endpointList(node));
+  if (node.role === "compute") {
+    // No LLM server here: the GPUs are the whole story. If one starts, the
+    // server moves the machine to "LLM serving" on its own.
+    if (node.status !== "offline") {
+      const load = node.load_avg && node.load_avg.length ? `load ${node.load_avg.map((v) => fmt1(v)).join(" ")}` : "";
+      const cpu = node.cpu_count ? `${node.cpu_count} CPUs` : "";
+      c.appendChild(el("div", "computefoot",
+        ["GPU compute · no LLM server running", cpu, load].filter(Boolean).join(" · ")));
+    }
+  } else {
+    c.appendChild(endpointList(node));
+  }
   return c;
 }
 
 function renderCards(data) {
   const grid = $("#cards");
   grid.innerHTML = "";
-  data.nodes.forEach((n) => grid.appendChild(nodeCard(n, (data.history || {})[n.name] || [])));
+  const shown = data.nodes.filter(inRole);
+  shown.forEach((n) => grid.appendChild(nodeCard(n, (data.history || {})[n.name] || [])));
+  if (!shown.length) grid.appendChild(el("div", "card hempty dim",
+    ROLE === "compute" ? "Every machine is running an LLM server right now."
+      : "No machine is running an LLM server right now."));
 }
 
 function renderTable(data) {
   const tb = $("#flat tbody");
   tb.innerHTML = "";
-  data.nodes.forEach((n) => {
+  data.nodes.filter(inRole).forEach((n) => {
     const rows = n.endpoints.length ? n.endpoints : [null];
     rows.forEach((e, i) => {
       const tr = el("tr");
@@ -580,7 +620,10 @@ function renderTable(data) {
         mtd.appendChild(el("div", "dim", `+${e.available_count} available`));
       tr.appendChild(mtd);
       const st = el("td");
-      if (!e) st.appendChild(statusChip(nodeStatusKind(n), n.status));
+      if (!e) {
+        st.appendChild(statusChip(nodeStatusKind(n), n.status));
+        if (n.role === "compute") st.appendChild(el("div", "dim", "GPU compute"));
+      }
       else if (!e.reachable) st.appendChild(statusChip("crit", "down"));
       else st.appendChild(statusChip("good", e.models.length ? "serving" : "ready"));
       if (e) st.appendChild(el("div", "dim", ENGINE_LABEL[e.engine] || "vLLM"));
@@ -607,14 +650,37 @@ function renderTable(data) {
   });
 }
 
+function renderRoleBar(data) {
+  const ns = data.nodes || [];
+  const llm = ns.filter((n) => n.role === "llm").length;
+  $("#cntAll").textContent = ns.length;
+  $("#cntLlm").textContent = llm;
+  $("#cntCompute").textContent = ns.length - llm;
+  document.querySelectorAll(".rolebar [data-role]").forEach((b) =>
+    b.setAttribute("aria-pressed", String(b.dataset.role === ROLE)));
+  $("#roleHint").textContent = ROLE === "compute"
+    ? "machines with no vLLM or Ollama server running"
+    : ROLE === "llm" ? "machines running vLLM or Ollama" : "";
+}
+
+function setRole(r) {
+  ROLE = r;
+  try { localStorage.setItem("fleet.role", r); } catch {}
+  if (LAST) render(LAST);
+  if (VIEW === "history" && typeof HIST !== "undefined" && HIST.data) renderHistory(HIST.data);
+}
+document.querySelectorAll(".rolebar [data-role]").forEach((b) =>
+  b.addEventListener("click", () => setRole(b.dataset.role)));
+
 function render(data) {
   LAST = data;
+  renderRoleBar(data);
   renderSummary(data);
   renderCards(data);
   renderTable(data);
   const f = data.fleet;
   $("#subtitle").textContent =
-    `${f.nodes_total} machines · ${f.endpoints_total} vLLM endpoints · polling every ${data.poll_interval_s}s`;
+    `${f.nodes_total} machines · ${f.endpoints_total} LLM endpoints · polling every ${data.poll_interval_s}s`;
   const agents = [...new Set(data.nodes.map((n) => n.agent_version).filter(Boolean))].sort();
   const want = data.expected_agent_version || data.server_version;
   const behind = agents.filter((v) => v !== want);

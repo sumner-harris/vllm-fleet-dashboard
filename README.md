@@ -367,9 +367,23 @@ nodes:
     note: "GB10 · lab bench"
 ```
 
-A node that serves nothing by design gets `expect_vllm: false` — it reads *online*
-with "no model loaded right now" instead of being flagged amber for a missing server.
-Delete the line once it starts serving.
+**LLM serving vs GPU compute — no config needed.** The switch at the top of the
+page (All · LLM serving · GPU compute) filters the cards, the table, the summary
+tiles and the History tab. Each machine sorts itself by what is running on it:
+
+- a vLLM or Ollama server is present → **LLM serving**, with endpoint rows and token stats;
+- nothing is running → **GPU compute**, with a card built around GPU utilization,
+  busy %, peak and memory, and no "missing server" warning;
+- an LLM server *disappears* → the machine stays under LLM serving, flagged
+  *degraded*, for `llm_grace_hours` (default 24) in case it crashed. After that it
+  moves to GPU compute. If a server comes back, it moves back at once.
+
+The "last seen" time comes from the history database, so a dashboard restart
+doesn't lose it. GPU utilization is tracked and stored for every machine either way.
+
+Override per machine only if the automatic choice is wrong: `expect_llm: true`
+always flags a missing server (for a box that must be serving), `expect_llm: false`
+never does. `expect_vllm` is accepted as the old name for the same key.
 
 A node with `agent: false` and `vllm_ports: [8000, 8001]` is polled directly over the
 network — you still get models, ports, throughput and KV cache, but no GPU stats.

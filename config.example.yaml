@@ -20,6 +20,9 @@ verify_lan: true
 # row per machine / endpoint / model and the raw rows are dropped. A few KB a
 # day. Set database: "" to turn the whole thing off.
 database: "./fleet-history.db"
+# When an LLM server disappears from a machine, it is flagged "degraded" for this
+# long (in case it crashed), then the machine is listed under GPU compute.
+llm_grace_hours: 24
 db_flush_s: 60
 keep_raw_days: 0        # >0 keeps that many days of full-resolution rows too
 
@@ -52,8 +55,10 @@ nodes:
   - name: spark-02
     host: 192.168.1.102
     note: "GB10"
-    # expect_vllm: false   # a machine that serves nothing by design: stays "online"
-    #                      # instead of being flagged for a missing server
+    # expect_llm: true     # usually leave this out. Machines sort themselves:
+    #                      # running vLLM or Ollama -> "LLM serving", nothing
+    #                      # running -> "GPU compute". true = always flag a missing
+    #                      # server; false = never flag one. (expect_vllm still works.)
 
   - name: spark-03
     host: 192.168.1.103
