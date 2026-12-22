@@ -128,6 +128,23 @@ run as a user that can execute `docker ps` and `nvidia-smi` (root by default).
 Re-running the installer later upgrades an agent in place — it reinstalls the file
 and restarts the service.
 
+#### Multiple vLLM engines behind gateways
+
+Set `FLEET_VLLM_GATEWAYS` in a systemd drop-in on the GPU host. Each entry pairs
+the exact Docker engine container name with its public OpenAI and optional
+Anthropic ports. For example, use `sudo systemctl edit vllm-fleet-agent` and enter
+
+```ini
+[Service]
+Environment="FLEET_VLLM_GATEWAYS=flash-engine-1:8031/8032,glimmer-engine-1:8033/8034"
+```
+
+Restart the agent with `sudo systemctl restart vllm-fleet-agent`. The agent reads
+metrics directly from each private worker, even if both use port 8100. The
+dashboard counts each engine once and shows both API URLs on its row. The
+node's `public_host` (or `host`) supplies the client address. Single-port entries
+such as `flash-engine-1:8031` still support the node-level `apis` mapping.
+
 Open the port to the dashboard host only:
 
 ```bash

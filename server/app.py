@@ -26,8 +26,8 @@ from fastapi import FastAPI, Header, HTTPException, Query
 
 from .store import HistoryStore
 
-SERVER_VERSION = "1.8.0"
-EXPECTED_AGENT_VERSION = "1.7.0"   # the agent this server release ships with
+SERVER_VERSION = "1.9.0"
+EXPECTED_AGENT_VERSION = "1.8.0"   # the agent this server release ships with
 from fastapi.responses import FileResponse, JSONResponse
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -406,6 +406,7 @@ def derive_endpoint(node: dict, entry: dict, now: float) -> dict:
     return {
         "port": entry["port"],
         "engine": engine,
+        "gateway_apis": normalize_apis(entry.get("apis")),
         "engine_version": entry.get("engine_version"),
         "label": (node.get("port_labels") or {}).get(port),
         "bind_scope": scope,
@@ -494,6 +495,13 @@ def attach_apis(node: dict, endpoints: list[dict]) -> list[dict]:
     Several ports onto the same engine must be one endpoint, or the same model
     and the same tokens appear twice.
     """
+    # An agent can report several independent gateway pairs on the same node.
+    # Keep one set of metrics per engine and use the legacy node mapping only
+    # for engines without explicit protocol ports.
+    for ep in endpoints:
+        gateway = ep.pop("gateway_apis", [])
+        if gateway:
+            ep["access_apis"] = [build_access(node, ep, a) for a in gateway]
     apis = node.get("apis") or []
     if not apis:
         return endpoints
@@ -502,7 +510,7 @@ def attach_apis(node: dict, endpoints: list[dict]) -> list[dict]:
     if primary is None:
         vllm = [e for e in endpoints if e["engine"] == "vllm"]
         primary = vllm[0] if len(vllm) == 1 else None
-    if primary is None:
+    if primary is None or primary.get("access_apis"):
         return endpoints
     primary["access_apis"] = [build_access(node, primary, a) for a in apis]
     return [e for e in endpoints if e is primary or e["port"] not in ports]

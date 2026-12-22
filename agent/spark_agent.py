@@ -39,7 +39,7 @@ from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-AGENT_VERSION = "1.7.0"
+AGENT_VERSION = "1.8.0"
 CACHE_TTL = 2.0  # seconds; collapses dashboard polls into one collection
 
 # Continuous GPU sampling. nvidia-smi's utilization figure covers only about the
@@ -688,18 +688,19 @@ def candidate_servers(containers: list[dict]) -> list[tuple[int, dict | None, st
     """(port, container, engine, implicit) for every model server worth probing."""
     seen: dict[int, tuple[dict | None, str, bool]] = {}
     # Explicit client port for engines behind a separate gateway, e.g.
-    # FLEET_VLLM_GATEWAYS=ergo-engine-1:8031. Resolve private IPs at each poll.
+    # FLEET_VLLM_GATEWAYS=engine:8031/8032 (OpenAI[/Anthropic]). Resolve private IPs at each poll.
     gateways = {}
     for spec in os.getenv("FLEET_VLLM_GATEWAYS", "").split(","):
-        name, _, port = spec.strip().rpartition(":")
-        if name and port.isdigit() and 0 < int(port) <= 65535:
-            gateways[name] = int(port)
+        name, _, ports = spec.strip().rpartition(":")
+        parts = ports.split("/")
+        if name and len(parts) <= 2 and all(p.isdecimal() and 0 < int(p) <= 65535 for p in parts):
+            gateways[name] = dict(zip(("openai", "anthropic"), map(int, parts)))
     for c in containers:
         if c["state"] != "running" or c.get("engine") not in ("vllm", "ollama"):
             continue
         if c["engine"] == "vllm" and c["name"] in gateways:
-            port = gateways[c["name"]]
-            seen[port] = (dict(c, behind_gateway=True), "vllm", False)
+            apis = gateways[c["name"]]
+            seen[apis["openai"]] = (dict(c, behind_gateway=True, apis=apis), "vllm", False)
             continue
         for p in c["ports"]:
             port = p.get("host_port")
@@ -998,6 +999,8 @@ def collect_servers(containers: list[dict]) -> list[dict]:
         port, container, engine, implicit = item
         if container and container.get("behind_gateway"):
             entry = probe_gateway_workers(port, container)
+            if "anthropic" in container["apis"]:
+                entry["apis"] = container["apis"]
             entry["bind_scope"], entry["listen_addrs"] = classify_bind(port, listens)
             return entry
         run = probe_ollama if engine == "ollama" else probe_vllm
